@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="utf-8">
+<title>3D 후진 주차 연습</title>
+<style>
+  body { margin: 0; overflow: hidden; font-family: sans-serif; }
+  #hud { position: fixed; left: 0; right: 0; bottom: 0; padding: 6px 16px; display: flex;
+         align-items: center; gap: 16px; font-size: 14px;
+         background: rgba(0, 0, 0, 0.75); color: white; }
+  #wheel { width: 44px; height: 44px; flex: none; }
+  #status { width: 290px; flex: none; }
+</style>
+</head>
+<body>
+<div id="hud">
+  <svg id="wheel" viewBox="0 0 64 64" fill="none" stroke="white" stroke-width="6">
+    <circle cx="32" cy="32" r="26"/><path d="M6 32H58M32 32V58"/>
+  </svg>
+  <div id="status"></div>
+  <div>↑ 전진 · ↓ 후진 · ←→ 핸들 · Space 브레이크 · C 핸들 바로 · V 시점 전환 · R 처음부터
+    · (운전석) Q 왼쪽 · E 오른쪽 · B 뒤 보기</div>
+</div>
+
+<script type="module">
+// ① 불러오기
+import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js";
+
+// ② 실제 치수 (단위: m)
+const CAR = { width: 1.8, length: 4.5, wheelbase: 2.7, rearOverhang: 0.9 };
+const BAY = { width: 2.5, depth: 5.0 };
+const EYE = { x: -0.37, y: 1.2, z: -1.6 };   // 뒷바퀴 축 기준 운전자 눈 위치
+const MAX_STEER = 35 * Math.PI / 180;        // 앞바퀴 최대 각도
+const STEER_RATIO = 15;                      // 앞바퀴 1도 = 핸들 15도
+const MAX_SPEED = 1.5;                       // 초속 1.5m (약 5km/h)
+
+// ③ 화면, 장면, 조명
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+document.body.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color("#bcd7ea");
+scene.add(new THREE.HemisphereLight("#ffffff", "#777777", 2.2));
+const sun = new THREE.DirectionalLight("#ffffff", 1.5);
+sun.position.set(-6, 12, -4);
+scene.add(sun);
+
+// ④ 상자 만들기 도우미
+function addBox(parent, [w, h, d], [x, y, z], color) {
+  const mesh = new THREE.Mesh(
+    new THREE.BoxGeometry(w, h, d),
+    new THREE.MeshLambertMaterial({ color })
+  );
+  mesh.position.set(x, y, z);
+  parent.add(mesh);
+}
+
+// ⑤ 주차장: 바닥과 주차선 (가운데 칸이 목표)
+addBox(scene, [60, 0.1, 60], [0, -0.05, 0], "#6b7076");
+addBox(scene, [BAY.width - 0.1, 0.01, BAY.depth], [0, 0.005, BAY.depth / 2], "#4f8a63");
+for (let i = -2; i <= 3; i++) {
+  addBox(scene, [0.1, 0.02, BAY.depth], [(i - 0.5) * BAY.width, 0.01, BAY.depth / 2], "#ffffff");
+}
+addBox(scene, [BAY.width * 5, 1, 0.2], [0, 0.5, BAY.depth + 0.4], "#a8a29a");
+
+// ⑥ 자동차: 원점은 뒷바퀴 축의 가운데, 앞쪽은 -z
+function makeCar(color) {
+  const car = new THREE.Group();
+  const middle = CAR.rearOverhang - CAR.length / 2;
+  const front = CAR.rearOverhang - CAR.length;
+  addBox(car, [CAR.width, 0.55, CAR.length], [0, 0.5, middle], color);
+  addBox(car, [1.4, 0.05, 1.7], [0, 1.45, -0.7], color);
+  for (const x of [-0.72, 0.72]) {
+    addBox(car, [0.07, 0.68, 0.07], [x, 1.1, -2.0], "#23272b");
+    addBox(car, [0.07, 0.68, 0.07], [x, 1.1, 0.15], "#23272b");
+    addBox(car, [0.3, 0.12, 0.06], [x * 0.9, 0.62, front], "#fff6c8");
+    addBox(car, [0.3, 0.12, 0.06], [x * 0.9, 0.62, CAR.rearOverhang], "#c62828");
+    for (const z of [0, -CAR.wheelbase]) {
+      addBox(car, [0.2, 0.6, 0.6], [x * 1.08, 0.3, z], "#15181a");
+    }
+  }
+  scene.add(car);
+  return car;
+}
+
+for (const x of [-BAY.width, BAY.width]) {
+  makeCar("#9aa3ab").position.set(x, 0, 3.85);
+}
+const myCar = makeCar("#2d6cb5");
+
+// ⑦ 내 차의 상태
+const state = {};
+function reset() {
+  // 통로에서 오른쪽을 보고 출발. 주차 칸은 차의 오른쪽에 있다
+  Object.assign(state, { x: -5, z: -2.6, heading: -Math.PI / 2, speed: 0, steer: 0, hits: 0, hitAt: null });
+}
+reset();
+
+// ⑧ 키보드 (한글 입력 상태에서도 되도록 e.code 사용)
+const keys = new Set();
+let topView = true;
+addEventListener("keydown", (e) => {
+  if (e.code.startsWith("Arrow") || e.code === "Space") e.preventDefault();
+  if (!e.repeat && e.code === "KeyV") topView = !topView;
+  if (e.code === "KeyR") reset();
+  if (e.code === "KeyC") state.steer = 0;
+  keys.add(e.code);
+});
+addEventListener("keyup", (e) => keys.delete(e.code));
+addEventListener("blur", () => keys.clear());
+
+// ⑨ 차 움직이기
+function moveToward(value, target, step) {
+  return value + Math.max(-step, Math.min(step, target - value));
+}
+
+function update(dt) {
+  const turn = keys.has("ArrowLeft") - keys.has("ArrowRight");
+  const limit = MAX_STEER;
+  state.steer = Math.max(-limit, Math.min(limit, state.steer + turn * 0.6 * dt));
+
+  const gas = keys.has("ArrowUp") - keys.has("ArrowDown");
+  if (keys.has("Space")) state.speed = moveToward(state.speed, 0, 5 * dt);
+  else state.speed = moveToward(state.speed, gas * MAX_SPEED, 1.5 * dt);
+
+    // 다음 위치를 먼저 계산해 보고, 안 부딪힐 때만 옮긴다
+  const heading = state.heading + (state.speed / CAR.wheelbase) * Math.tan(state.steer) * dt;
+  const x = state.x - Math.sin(heading) * state.speed * dt;
+  const z = state.z - Math.cos(heading) * state.speed * dt;
+  const corners = carCorners(x, z, heading);
+
+  if (obstacles.some((obstacle) => overlaps(corners, obstacle))) {
+    state.speed = 0;
+    if (!state.hitAt) {
+      state.hits += 1;
+      state.hitAt = { x: state.x, z: state.z };
+    }
+  } else {
+    Object.assign(state, { x, z, heading });
+    // 부딪힌 자리에서 20cm 넘게 벗어나면 충돌 상태 해제
+    if (state.hitAt && Math.hypot(x - state.hitAt.x, z - state.hitAt.z) > 0.2) {
+      state.hitAt = null;
+    }
+  }
+
+  myCar.position.set(state.x, 0, state.z);
+  myCar.rotation.y = state.heading;
+}
+
+// ⑧-2 충돌 감지
+// 차의 네 모서리가 주차장 어디에 있는지 계산
+function carCorners(x, z, heading) {
+  const side = CAR.width / 2;
+  const back = CAR.rearOverhang;
+  const front = CAR.rearOverhang - CAR.length;
+  const sin = Math.sin(heading), cos = Math.cos(heading);
+  return [[-side, front], [side, front], [side, back], [-side, back]].map(
+    ([lx, lz]) => [x + lx * cos + lz * sin, z - lx * sin + lz * cos]
+  );
+}
+
+// 두 사각형이 겹치는지 검사 (SAT)
+function overlaps(a, b) {
+  for (const shape of [a, b]) {
+    for (let i = 0; i < 2; i++) {
+      const [x1, z1] = shape[i];
+      const [x2, z2] = shape[i + 1];
+      const axis = [z2 - z1, x1 - x2];
+      const shadow = (points) => points.map(([x, z]) => x * axis[0] + z * axis[1]);
+      const sa = shadow(a), sb = shadow(b);
+      if (Math.max(...sa) <= Math.min(...sb) || Math.max(...sb) <= Math.min(...sa)) {
+        return false;   // 틈이 보이는 방향이 하나라도 있으면 안 겹침
+      }
+    }
+  }
+  return true;
+}
+
+const wallSide = BAY.width * 2.5;
+const obstacles = [
+  carCorners(-BAY.width, 3.85, 0),
+  carCorners(BAY.width, 3.85, 0),
+  [[-wallSide, 5.3], [wallSide, 5.3], [wallSide, 5.5], [-wallSide, 5.5]],   // 뒷벽
+];
+
+// ⑩ 카메라 두 대: 위에서 보기, 운전석에서 보기
+const topCamera = new THREE.OrthographicCamera();
+topCamera.position.set(0, 20, 0);
+topCamera.up.set(0, 0, -1);
+topCamera.lookAt(0, 0, 0);
+
+const driverCamera = new THREE.PerspectiveCamera(60, 1, 0.05, 100);
+driverCamera.position.set(EYE.x, EYE.y, EYE.z);
+driverCamera.rotation.order = "YXZ";
+myCar.add(driverCamera);
+
+function lookAround() {
+  let angle = 0;
+  if (keys.has("KeyQ")) angle = 75;
+  if (keys.has("KeyE")) angle = -75;
+  if (keys.has("KeyB")) angle = 180;
+  driverCamera.rotation.set(-0.12, angle * Math.PI / 180, 0);
+}
+
+function resize() {
+  const ratio = innerWidth / innerHeight;
+  const half = Math.max(7, 9 / ratio);   // 위에서 볼 때 세로로 보이는 범위의 절반
+  topCamera.top = half;
+  topCamera.bottom = -half;
+  topCamera.left = -half * ratio;
+  topCamera.right = half * ratio;
+  topCamera.updateProjectionMatrix();
+  driverCamera.aspect = ratio;
+  driverCamera.updateProjectionMatrix();
+  renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+  renderer.setSize(innerWidth, innerHeight);
+}
+addEventListener("resize", resize);
+resize();
+
+// ⑪ 계기판
+const wheel = document.getElementById("wheel");
+const statusText = document.getElementById("status");
+function drawHud() {
+  const degrees = Math.round(state.steer * 180 / Math.PI * STEER_RATIO);
+  wheel.style.transform = `rotate(${-degrees}deg)`;
+  const side = degrees > 0 ? "왼쪽" : degrees < 0 ? "오른쪽" : "가운데";
+  const kmh = Math.abs(state.speed * 3.6).toFixed(1);
+  statusText.textContent = `핸들 ${side} ${Math.abs(degrees)}° · ${kmh}km/h · 충돌 ${state.hits}회`;
+  document.getElementById("hud").style.background = state.hitAt ? "rgba(190, 30, 30, 0.9)" : "";
+}
+
+// ⑫ 매 프레임 반복
+let last = performance.now();
+renderer.setAnimationLoop(() => {
+  const now = performance.now();
+  const dt = Math.min((now - last) / 1000, 0.05);
+  last = now;
+  update(dt);
+  lookAround();
+  drawHud();
+  renderer.render(scene, topView ? topCamera : driverCamera);
+});
+</script>
+</body>
+</html>

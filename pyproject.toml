@@ -1,0 +1,8 @@
+[project]
+name = "parking-sense"
+version = "0.1.0"
+requires-python = ">=3.15"
+dependencies = [
+    "pandas>=3.1.2",
+    "streamlit>=1.69.0",
+]
