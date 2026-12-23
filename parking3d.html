@@ -13,22 +13,33 @@
   #result { position: fixed; top: 16px; left: 50%; transform: translateX(-50%);
             padding: 14px 24px; border-radius: 8px; text-align: center; line-height: 1.6;
             white-space: pre-line; background: rgba(0, 0, 0, 0.8); color: white; }
+  .mirror { position: fixed; top: 16px; box-sizing: border-box;
+            border: 6px solid #15181a; }
+  #blink { color: #ffc107; font-weight: bold; }
 </style>
 </head>
 <body>
 <div id="result" hidden></div>
+<div class="mirror" id="mirrorLeft"></div>
+<div class="mirror" id="mirrorRight"></div>
 <div id="hud">
   <svg id="wheel" viewBox="0 0 64 64" fill="none" stroke="white" stroke-width="6">
     <circle cx="32" cy="32" r="26"/><path d="M6 32H58M32 32V58"/>
   </svg>
-  <div><b id="course"></b><div id="status"></div></div>
-  <div>↑ 전진 · ↓ 후진 · ←→ 핸들 · Space 브레이크 · C 핸들 바로 · V 시점 전환 · R 처음부터 · P 주차 완료
-    · (운전석) Q 왼쪽 · E 오른쪽 · B 뒤 보기</div>
+  <div><b id="course"></b><span id="blink"></span><div id="status"></div></div>
+  <div>1 후진 주차 · 2 평행 주차 · 3 좁은 길 · 4 직각주차 · 5 한 바퀴 · ↑ 전진 · ↓ 후진 · ←→ 핸들 · Space 브레이크 · C 핸들 바로 · V 시점 전환 · Z 넓게 보기 · R 처음부터 · P 주차 완료 · F 주차브레이크 · A 가속 · , 왼쪽 깜빡이 · . 오른쪽 깜빡이 · H 비상등
+    · (운전석) Q 왼쪽 · E 오른쪽 · B 뒤 보기 · N 왼쪽 거울 · M 오른쪽 거울(방향키로 맞추기)</div>
 </div>
-
+<script type="importmap">
+  { "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.170.0/examples/jsm/"
+  }}
+</script>
 <script type="module">
 // ① 불러오기
 import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js";
+import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
 
 // ② 실제 치수 (단위: m)
 const CAR = { width: 1.8, length: 4.5, wheelbase: 2.7, rearOverhang: 0.9 };
@@ -38,65 +49,427 @@ const STEER_RATIO = 15;                      // 앞바퀴 1도 = 핸들 15도
 const MAX_SPEED = 1.5;                       // 초속 1.5m (약 5km/h)
 
 // ③ 코스 데이터: 새 코스는 여기에 추가한다
+const BAY_LINES = Array.from({ length: 14 }, (_, i) => (i - 6.5) * 2.5);   // 13칸을 나누는 선 14개
+const CAR_COLORS = ["#9aa3ab", "#e4e6e8", "#3a3f45", "#8c2f2f", "#5d6f5a"];
+
+// 좁은 길: 양쪽에 세워진 차 두 대 한 쌍. x는 차의 가운데, middle은 지나갈 길의 가운데
+const PASSAGE = 2.5;   // 차 사이로 지나갈 폭 (m). 줄이면 어려워진다
+function carPair(x, middle) {
+  const side = PASSAGE / 2 + CAR.width / 2;
+  return [
+    { x: x - 1.35, z: middle + side, heading: -Math.PI / 2 },   // 오른쪽 차 (같은 방향)
+    { x: x + 1.35, z: middle - side, heading: Math.PI / 2 },    // 왼쪽 차 (반대 방향)
+  ];
+}
+
+// 둥근 모퉁이를 짧은 직선 여러 개로 나눈 점들 (중심 x, z, 시작 각도, 끝 각도, 반경 1m)
+function corner(x, z, from, to, radius = 1) {
+  return Array.from({ length: 9 }, (_, i) => {
+    const angle = (from + (to - from) * i / 8) * Math.PI / 180;
+    return [x + Math.cos(angle) * radius, z + Math.sin(angle) * radius];
+  });
+}
+
+// 한 바퀴 도는 길의 선 . 교차로가 있는 아래쪽 가운데 15m는 비워 둔다
+function loopLine(halfX, halfZ, radius) {
+  const x = halfX - radius, z = halfZ - radius;
+  return [
+    [-7.5, halfZ], ...corner(-x, z, 90, 180, radius), ...corner(-x, -z, 180, 270, radius),
+      ...corner(x, -z, 270, 360, radius), ...corner(x, z, 0, 90, radius), [7.5, halfZ],
+  ];
+}
+
 const COURSES = {
   reverse: {
     name: "후진 주차",
     start: { x: -5, z: -2.6, heading: -Math.PI / 2 },   // 통로에서 오른쪽을 보고 출발
     bay: { x1: -1.25, x2: 1.25, z1: 0, z2: 5 },         // 목표 칸 (폭 2.5m, 길이 5m)
     parkedCars: [
-      { x: -2.5, z: 3.85, heading: 0 },
-      { x: 2.5, z: 3.85, heading: 0 },
+      // 숫자는 칸 번호. 0번이 목표 칸이라 비워 둔다
+      ...[-6, -5, -3, -1, 1, 2, 4, 6].map((i) => ({ x: i * 2.5, z: 3.85, heading: 0 })),
+      ...[-5, -2, 0, 3, 5].map((i) => ({ x: i * 2.5, z: -9.85, heading: Math.PI })),   // 맞은편
     ],
-    walls: [{ x: 0, z: 5.4, width: 12.5, depth: 0.2, height: 1 }],
-    lines: [-6.25, -3.75, -1.25, 1.25, 3.75, 6.25].map(
-      (x) => ({ x, z: 2.5, width: 0.1, depth: 5 })
+    walls: [
+      { x: 0, z: 5.4, width: 32.5, depth: 0.2, height: 1 },
+      { x: 0, z: -11.4, width: 32.5, depth: 0.2, height: 1 },
+    ],
+    lines: [
+      ...BAY_LINES.map((x) => ({ x, z: 2.5, width: 0.1, depth: 5 })),
+      ...BAY_LINES.map((x) => ({ x, z: -8.5, width: 0.1, depth: 5 })),
+    ],
+  },
+  parallel: {
+    name: "평행 주차",
+    curb: true,                                           // 연석 기준으로 판정
+    start: { x: -5, z: -1.2, heading: -Math.PI / 2 },     // 길에서 오른쪽을 보고 출발
+    bay: { x1: -3.75, x2: 3.75, z1: 0, z2: 2.5 },         // 목표 칸 (길이 7.5m, 폭 2.5m)
+    parkedCars: [-18.35, -12.85, -7.35, 4.65, 10.15, 15.65].map(
+      (x) => ({ x, z: 1.5, heading: -Math.PI / 2 })
     ),
+    walls: [{ x: 0, z: 2.6, width: 50, depth: 0.2, height: 0.15 }],   // 연석
+    lines: [
+      { x: 0, z: 0, width: 50, depth: 0.1 },
+      { x: -3.75, z: 1.25, width: 0.1, depth: 2.5 },
+      { x: 3.75, z: 1.25, width: 0.1, depth: 2.5 },
+    ],
+  },
+  narrow: {
+    name: "좁은 길",
+    passing: true,                                        // 지나온 길의 간격으로 판정
+    start: { x: -9, z: 0, heading: -Math.PI / 2 },
+    bay: { x1: 36, x2: 43, z1: -1.9, z2: 2.9 },           // 도착 칸
+    parkedCars: [
+      ...carPair(0, 0), ...carPair(5.3, 0), ...carPair(10.6, 0),
+      ...carPair(20.5, 0.6), ...carPair(25.8, 0.6), ...carPair(31.1, 0.6),   // 길이 오른쪽으로 60cm 어긋남
+    ],
+    walls: [
+      { x: 16, z: 4.2, width: 60, depth: 0.2, height: 2 },
+      { x: 16, z: -3.6, width: 60, depth: 0.2, height: 2 },
+    ],
+    lines: [],
+  },
+  exam: {
+    name: "직각주차",
+    exam: true,                                           // 기능시험 방식으로 채점
+    start: { x: -13, z: -1.75, heading: -Math.PI / 2 },
+    bay: { x1: -1.5, x2: 1.5, z1: 0, z2: 4.8 },           // 차고 (폭 3.0m, 길이 4.8m)
+    parkedCars: [], walls: [], lines: [],
+    // 검지선: 길 폭 3.5m, 차고 양쪽으로 4.8m씩, 모퉁이 반경 1m
+    detect: [
+      [[-6.3, -3.5], [6.3, -3.5]],
+      [[-6.3, 0], ...corner(-2.5, 1, -90, 0), [-1.5, 4.8], [1.5, 4.8], ...corner(2.5, 1, 180, 270), [6.3, 0]],
+    ],
+    confirmZ: 3.8,                                        // 확인선: 차고 끝에서 1m 앞
+    gateX: 6.3,                                           // 코스가 시작하고 끝나는 곳
+    timeLimit: 120,
+  },
+  lap: {
+    name: "한 바퀴",
+    lap: true,                                            // 출발부터 종료까지 채점
+    start: { x: -31.6, z: -32.5, heading: -Math.PI / 2 },
+    bay: { x1: 0, x2: 0, z1: 0, z2: 0 },                  // 주차 칸 없음
+    parkedCars: [], walls: [], lines: [],
+    detect: [loopLine(46, 31, 6), loopLine(49, 34, 9)],   // 길가장자리선, 중앙선 (차로 폭 3m)
+    kerbs: [loopLine(45.7, 30.7, 5.7), loopLine(52.3, 37.3, 12.3)],   // 연석
+    marks: [                                              // 채점과 상관없는 선
+      loopLine(52, 37, 12),
+      [[7.5, 31], ...corner(7.5, 27, 90, 180, 4), [3.5, 15]], [[-7.5, 31], ...corner(-7.5, 27, 90, 0, 4), [-3.5, 15]],
+      [[7.5, 37], ...corner(7.5, 41, 270, 180, 4), [3.5, 50]], [[-7.5, 37], ...corner(-7.5, 41, -90, 0, 4), [-3.5, 50]],
+    ],
+    startX: -27.5, finishX: -33.5,                        // 출발선, 종료선
+    accelZ: [-20, 20],                                    // 가속 구간 40m
+    stopX: 12.65,                                         // 정지선 (횡단보도 2m 앞)
   },
 };
 
 // ④ 화면, 장면, 조명
 const renderer = new THREE.WebGLRenderer({ antialias: true });
+renderer.toneMapping = THREE.ACESFilmicToneMapping;   // 밝기를 사진처럼 부드럽게
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+renderer.shadowMap.autoUpdate = false;                // 그림자는 프레임마다 한 번만 계산
 document.body.appendChild(renderer.domElement);
-const scene = new THREE.Scene();
-scene.background = new THREE.Color("#bcd7ea");
-scene.add(new THREE.HemisphereLight("#ffffff", "#777777", 2.2));
-const sun = new THREE.DirectionalLight("#ffffff", 1.5);
-sun.position.set(-6, 12, -4);
-scene.add(sun);
 
-// ⑤ 상자 만들기 도우미
-function addBox(parent, [w, h, d], [x, y, z], color) {
+const scene = new THREE.Scene();
+scene.fog = new THREE.Fog("#cfd9df", 35, 95);   // 멀수록 뿌옇게
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;   // 주변 빛 반사
+scene.environmentIntensity = 0.4;
+
+const sun = new THREE.DirectionalLight("#fff3e0", 2);
+sun.position.set(-8, 14, -7);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.normalBias = 0.03;
+Object.assign(sun.shadow.camera, { left: -20, right: 20, top: 20, bottom: -20, near: 1, far: 40 });
+scene.add(sun, sun.target);
+
+// ⑤ 상자 만들기 도우미 (paint가 true면 자동차 도장처럼 반짝임)
+function addBox(parent, [w, h, d], [x, y, z], color, paint = false) {
   const mesh = new THREE.Mesh(
     new THREE.BoxGeometry(w, h, d),
-    new THREE.MeshLambertMaterial({ color })
+    new THREE.MeshStandardMaterial({ color, 
+      roughness: paint ? 0.45 : 0.9,
+      metalness: paint ? 0.2 : 0,
+     })
   );
   mesh.position.set(x, y, z);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  parent.add(mesh);
+  return mesh;
+}
+
+// ⑤-2 질감: 이미지 파일 없이 캔버스에 직접 그린다
+function makeCanvas(width, height, draw) {
+  const canvas = document.createElement("canvas");
+  canvas.width = width;
+  canvas.height = height;
+  draw(canvas.getContext("2d"), width, height);
+  const texture = new THREE.CanvasTexture(canvas);
+  texture.colorSpace = THREE.SRGBColorSpace;
+  texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
+  texture.anisotropy = 8;   // 비스듬히 봐도 덜 흐리게
+  return texture;
+}
+
+// 점마다 밝기를 조금씩 다르게 해서 거친 표면처럼 보이게 한다
+function addGrain(ctx, w, h, strength) {
+  const image = ctx.getImageData(0, 0, w, h);
+  for (let i = 0; i < image.data.length; i += 4) {
+    const shift = (Math.random() - 0.5) * strength;
+    for (let c = 0; c < 3; c++) image.data[i + c] += shift;
+  }
+  ctx.putImageData(image, 0, 0);
+}
+
+// 흐릿한 얼룩. 가장자리를 넘으면 반대쪽에도 그려서 이음새를 없앤다
+function addBlot(ctx, w, h, x, y, radius, color) {
+  for (const dx of [-w, 0, w]) {
+    for (const dy of [-h, 0, h]) {
+      const glow = ctx.createRadialGradient(x + dx, y + dy, 0, x + dx, y + dy, radius);
+      glow.addColorStop(0, color);
+      glow.addColorStop(1, "rgba(0, 0, 0, 0)");
+      ctx.fillStyle = glow;
+      ctx.fillRect(x + dx - radius, y + dy - radius, radius * 2, radius * 2);
+    }
+  }
+}
+
+const asphalt = makeCanvas(1024, 1024, (ctx, w, h) => {
+  ctx.fillStyle = "#5f6265";
+  ctx.fillRect(0, 0, w, h);
+  for (let i = 0; i < 40; i++) {
+    const color = i % 3 ? "rgba(30, 32, 34, 0.05)" : "rgba(190, 190, 185, 0.05)";
+    addBlot(ctx, w, h, Math.random() * w, Math.random() * h, 80 + Math.random() * 180, color);
+  }
+  addGrain(ctx, w, h, 60);
+});
+
+const concrete = makeCanvas(512, 512, (ctx, w, h) => {
+  ctx.fillStyle = "#a9a59d";
+  ctx.fillRect(0, 0, w, h);
+  for (let i = 0; i < 25; i++) {
+    addBlot(ctx, w, h, Math.random() * w, Math.random() * h, 30 + Math.random() * 90, "rgba(60, 56, 50, 0.12)");
+  }
+  addGrain(ctx, w, h, 30);
+});
+
+// 군데군데 벗겨진 흰 페인트
+const paintTexture = makeCanvas(512, 512, (ctx, w, h) => {
+  ctx.fillStyle = "#dcdcd6";
+  ctx.fillRect(0, 0, w, h);
+  ctx.globalCompositeOperation = "destination-out";   // 칠한 곳을 지우기
+  for (let i = 0; i < 2600; i++) {
+    ctx.globalAlpha = Math.random();
+    ctx.fillRect(Math.random() * w, Math.random() * h, 1 + Math.random() * 5, 1 + Math.random() * 7);
+  }
+});
+
+const sky = makeCanvas(1024, 512, (ctx, w, h) => {
+  const gradient = ctx.createLinearGradient(0, 0, 0, h / 2);
+  gradient.addColorStop(0, "#5f93c4");
+  gradient.addColorStop(1, "#cfd9df");                // 지평선은 안개와 같은 색
+  ctx.fillStyle = gradient;
+  ctx.fillRect(0, 0, w, h);
+});
+sky.mapping = THREE.EquirectangularReflectionMapping;
+scene.background = sky;
+
+const ASPHALT = new THREE.MeshStandardMaterial({ map: asphalt, bumpMap: asphalt, bumpScale: 1.5, roughness: 0.95 });
+const PAINT = new THREE.MeshStandardMaterial({ map: paintTexture, transparent: true, roughness: 0.8 });
+const YELLOW = PAINT.clone();
+YELLOW.color.set("#f0b400");
+const ACCEL = new THREE.MeshStandardMaterial({ color: "#3b82f6", transparent: true, opacity: 0.3});
+const TARGET = new THREE.MeshStandardMaterial({ color: "#3fae6a", transparent: true, opacity: 0.35 });
+
+// 바닥에 까는 얇은 면. tile은 무늬 한 장이 덮는 길이(m)
+function addFlat(parent, width, depth, [x, y, z], material, tile = 1) {
+  const geometry = new THREE.PlaneGeometry(width, depth).rotateX(-Math.PI / 2);
+  const uv = geometry.attributes.uv;
+  for (let i = 0; i < uv.count; i++) {
+    uv.setXY(i, (uv.getX(i) * width + x) / tile, (uv.getY(i) * depth + z) / tile);
+  }
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.position.set(x, y, z);
+  mesh.receiveShadow = true;
   parent.add(mesh);
 }
 
-addBox(scene, [60, 0.1, 60], [0, -0.05, 0], "#6b7076");   // 바닥
 
-// ⑥ 자동차: 원점은 뒷바퀴 축의 가운데, 앞쪽은 -z
-function makeCar(parent, color) {
-  const car = new THREE.Group();
-  const middle = CAR.rearOverhang - CAR.length / 2;
-  const front = CAR.rearOverhang - CAR.length;
-  addBox(car, [CAR.width, 0.55, CAR.length], [0, 0.5, middle], color);
-  addBox(car, [1.4, 0.05, 1.7], [0, 1.45, -0.7], color);
-  for (const x of [-0.72, 0.72]) {
-    addBox(car, [0.07, 0.68, 0.07], [x, 1.1, -2.0], "#23272b");
-    addBox(car, [0.07, 0.68, 0.07], [x, 1.1, 0.15], "#23272b");
-    addBox(car, [0.3, 0.12, 0.06], [x * 0.9, 0.62, front], "#fff6c8");
-    addBox(car, [0.3, 0.12, 0.06], [x * 0.9, 0.62, CAR.rearOverhang], "#c62828");
-    for (const z of [0, -CAR.wheelbase]) {
-      addBox(car, [0.2, 0.6, 0.6], [x * 1.08, 0.3, z], "#15181a");
+
+// 두 점을 잇는 선 긋기
+function addStripe(parent, [ax, az], [bx, bz], width, material) {
+  const stripe = new THREE.Group();
+  stripe.position.set((ax + bx) / 2, 0, (az + bz) / 2);
+  stripe.rotation.y = Math.atan2(bx - ax, bz - az);
+  addFlat(stripe, width, Math.hypot(bx - ax, bz - az) + width / 2, [0, 0.012, 0], material);
+  parent.add(stripe);
+}
+
+addFlat(scene, 200, 200, [0, 0, 0], ASPHALT, 8);   // 바닥
+
+// 한 바퀴 코스의 연석, 출발선, 횡단보도, 신호등
+const LAMPS = ["#ff3b30", "#ffc107", "#34d058"].map((color) => new THREE.MeshBasicMaterial({color}));
+const LAMP_OFF = new THREE.MeshBasicMaterial({color: "#22262a"});
+const lampMeshs = [];
+
+function buildLap() {
+  for(const line of course.marks) {
+    for(let i = 1; i < line.length; i++) addStripe(courseGroup, line[i - 1], line[i], 0.12, PAINT);
+  }
+  for(const line of course.kerbs) {
+    for(let i = 1; i < line.length; i++) {
+      const [ax, az] = line[i - 1], [bx, bz] = line[i];
+      const kerb = addBox(courseGroup, [0.15, 0.12, Math.hypot(bx - ax, bz - az) + 0.05], 
+        [(ax + bx) / 2, 0.06, (az + bz) / 2], "#b9b4a8");
+        kerb.rotation.y = Math.atan2(bx - ax, bz - az);
     }
   }
+  for(const x of [course.startX, course.finishX]) addStripe(courseGroup, [x, -31.1], [x, -33.9], 0.5, PAINT);
+  for(const z of course.accelZ) addStripe(courseGroup, [46.1, z], [48.9, z], 0.3, PAINT);
+  const [z1, z2] = course.accelZ;
+  addFlat(courseGroup, 2.8, z2 - z1, [47.5, 0.006, (z1 + z2) / 2], ACCEL);
+  addStripe(courseGroup, [course.stopX, 31.1], [course.stopX, 33.9], 0.3, PAINT);
+  for(let z = 31.5; z < 37; z += 1) addStripe(courseGroup, [8.5, z], [10.5, z], 0.5, PAINT);    // 횡단 보도
+  
+  addBox(courseGroup, [0.15, 3.6, 0.15], [-7.5, 1.8, 29.6], "#4a4f54");
+  addBox(courseGroup, [0.25, 0.5, 1.5], [-7.5, 3.6, 30.3], "#15181a");
+  lampMeshs.length = 0;
+  for(let i = 0; i < 3; i++) {
+    const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.19, 20, 12), LAMP_OFF);
+    lamp.position.set(-7.35, 3.6, 30.75 - i * 0.45);
+    courseGroup.add(lamp);
+    lampMeshs.push(lamp);
+  }
+}
+
+// 자동차 : 원점은 뒷바퀴 축의 가운데, 앞쪽은 -z
+// 옆모습(앞으로 U, 위로 Y)을 그린 뒤 차폭만큼 밀어내 입체로 만든다.
+function extrudeSide(shape, width, bevel) {
+  const geometry = new THREE.ExtrudeGeometry(shape, {
+    depth: width - bevel * 2, curveSegments: 24, bevelSegments: 4,
+    bevelThickness: bevel, bevelSize: bevel, bevelOffset: -bevel,
+  });
+  geometry.translate(0, 0, -(width / 2 - bevel));
+  geometry.rotateY(Math.PI / 2);    // 옆모습의 앞쪽은 -Z로 돌리기
+  return geometry;
+}
+
+function makeBodyGeometry() {
+  const back = -CAR.rearOverhang;
+  const front = CAR.length - CAR.rearOverhang;
+  const side = new THREE.Shape();
+  side.moveTo(back + 0.08, 0.22);
+  for(const wheel of [0, CAR.wheelbase]) {
+    side.absarc(wheel, 0.32, 0.38, Math.PI + 0.266, -0.266, true);      // 바퀴 자리 파내기
+  }
+  side.lineTo(front - 0.12, 0.22);
+  side.quadraticCurveTo(front, 0.24, front, 0.4);       // 앞 범퍼
+  side.quadraticCurveTo(front, 0.66, front - 0.2, 0.71);          
+  side.quadraticCurveTo(2.9, 0.83, 2.4, 0.87);          // 보닛
+  side.lineTo(2.32, 0.78);                              // 실내 바닥
+  side.lineTo(-0.35, 0.78);
+  side.lineTo(-0.42, 0.93);                             // 트렁크
+  side.quadraticCurveTo(back + 0.05, 0.95, back + 0.02, 0.8);
+  side.quadraticCurveTo(back, 0.6, back, 0.4);          // 뒤 범퍼
+  side.quadraticCurveTo(back, 0.24, back + 0.08, 0.22);
+  return extrudeSide(side, CAR.width, 0.06);
+}
+
+function makeGlassGeometry() {
+  const side = new THREE.Shape();
+  side.moveTo(2.36, 0.86);
+  side.quadraticCurveTo(1.95, 1.2, 1.5, 1.41);          // 앞 유리
+  side.lineTo(0.15, 1.41);
+  side.quadraticCurveTo(-0.3, 1.2, -0.62, 0.92);        // 뒤 유리
+  const geometry = extrudeSide(side, 1.66, 0.02);
+  const point = geometry.attributes.position;
+  for(let i = 0; i < point.count; i++) {                // 위로 갈수록 좁게
+    point.setX(i, point.getX(i) * (1 - 0.3 * (point.getY(i) - 0.86)));
+  }
+  geometry.computeVertexNormals();
+  return geometry;
+}
+
+const CAR_PARTS = {
+  body: makeBodyGeometry(),
+  glass: makeGlassGeometry(),
+  tire: new THREE.CylinderGeometry(0.32, 0.32, 0.2, 32).rotateZ(Math.PI / 2),
+  rim: new THREE.CylinderGeometry(0.2, 0.2, 0.205, 32).rotateZ(Math.PI / 2),
+};
+
+// 유리는 바깥 면만 그려서, 운전석 안에서는 밖이 그대로 보인다.
+const GLASS = new THREE.MeshStandardMaterial({ color: "#14191d", roughness: 0.15, metalness: 0.4});
+const TIRE = new THREE.MeshStandardMaterial({ color: "#141618", roughness: 0.9});
+const RIM = new THREE.MeshStandardMaterial({ color: "#a9afb5", roughness: 0.35, metalness: 0.7});
+
+function addPart(parent, geometry, material, x = 0, y = 0, z = 0) {
+  const mesh = new THREE.Mesh(geometry, material);
+  mesh.position.set(x, y, z);
+  mesh.castShadow = true;
+  mesh.receiveShadow = true;
+  parent.add(mesh);
+}
+
+// 두 점을 잇는 기둥
+function addPillar(parent, from, to, material) {
+  const start = new THREE.Vector3(...from), end = new THREE.Vector3(...to);
+  const pillar = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.07, start.distanceTo(end)), material);
+  pillar.position.lerpVectors(start, end, 0.5);
+  pillar.lookAt(end);
+  pillar.castShadow = true;
+  parent.add(pillar);
+}
+
+function makeCar(parent, color) {
+  const car = new THREE.Group();
+  const paint = new THREE.MeshPhysicalMaterial({
+    color, roughness: 0.5, metalness: 0.1, clearcoat: 0.4, clearcoatRoughness: 0.3,
+  });
+  const front = CAR.rearOverhang - CAR.length, back = CAR.rearOverhang;
+
+  addPart(car, CAR_PARTS.body, paint);
+  addPart(car, CAR_PARTS.glass, GLASS);
+  addPart(car, new THREE.BoxGeometry(1.4, 0.05, 1.5), paint, 0, 1.43, -0.82);     // 지붕
+  addBox(car, [1.6, 0.02, 2.6], [0, 0.79, -1.0], "#24282c");                      // 실내 바닥
+
+  for(const side of [-1, 1]) {
+    addPart(car, new THREE.BoxGeometry(0.06, 0.13, 2.76), paint, side * 0.85, 0.84, -0.99);     // 문 윗부분
+    addPillar(car, [side * 0.82, 0.88, -2.36], [side * 0.69, 1.42, -1.5], paint);
+    addPillar(car, [side * 0.83, 0.88, -0.75], [side * 0.7, 1.42, -0.75], paint);
+    addPillar(car, [side * 0.82, 0.92, 0.58], [side * 0.69, 1.42, -0.12], paint);
+
+    addBox(car, [0.4, 0.09, 0.08], [side * 0.62, 0.58, front + 0.045], "#fff8dc");      // 전조등
+    addBox(car, [0.36, 0.1, 0.06], [side * 0.64, 0.68, back - 0.03], "#b3141c");        // 후미등
+    for(const z of [0, -CAR.wheelbase]) {
+      addPart(car, CAR_PARTS.tire, TIRE, side * 0.78, 0.32, z);
+      addPart(car, CAR_PARTS.rim, RIM, side * 0.78, 0.32, z);
+    }
+  }
+  addBox(car, [0.8, 0.12, 0.05], [0, 0.42, front + 0.025], "#15181a");          // 그릴
   parent.add(car);
   return car;
 }
 
 const myCar = makeCar(scene, "#2d6cb5");
+
+// 운전석 부품 : 대시보드와 핸들
+addBox(myCar, [1.6, 0.12, 0.4], [0, 0.83, -2.15], "#1b1e21");
+
+const steeringColumn = new THREE.Group();
+steeringColumn.position.set(EYE.x, 0.9, -2.0)
+steeringColumn.rotation.x = -0.4;
+myCar.add(steeringColumn);
+
+const steeringWheel = new THREE.Group();    // 회전 담당
+steeringColumn.add(steeringWheel);
+steeringWheel.add(new THREE.Mesh(
+  new THREE.TorusGeometry(0.17, 0.014, 12, 48),
+  new THREE.MeshStandardMaterial({ color: "#101214", roughness: 0.6})
+));
+addBox(steeringWheel, [0.32, 0.03, 0.015], [0, 0, 0], "#2b2f33");
+addBox(steeringWheel, [0.03, 0.16, 0.015], [0, -0.08, 0], "#2b2f33");
 
 // ⑦ 내 차의 상태와 코스 불러오기
 const resultBox = document.getElementById("result");
@@ -106,7 +479,14 @@ let courseGroup;       // 지금 코스의 3D 물체 묶음
 let obstacles = [];    // 부딪히면 안 되는 사각형들
 
 function reset() {
-  Object.assign(state, course.start, { speed: 0, steer: 0, hits: 0, hitAt: null });
+  Object.assign(state, course.start, { speed: 0, steer: 0, hits: 0, hitAt: null, minLeft: Infinity, minRight: Infinity, brake: false });
+  state.exam = { time: 0, touches: 0, touching: false, confirmed: false, braked: false, started: false, done: false };
+  state.blink = null;
+  state.lap = {
+    clock: Math.random() * 27, touches: 0, touching: false, over: 0, overNow: false, topSpeed: 0,
+    left: false, accel: false, signal: false, sudden: null, suddenZ: -8 + Math.random() * 20,
+    penalties: {}, fail: "", done: false,
+  };
   resultBox.hidden = true;
 }
 
@@ -117,18 +497,26 @@ function loadCourse(id) {
   scene.add(courseGroup);
 
   const { x1, x2, z1, z2 } = course.bay;
-  addBox(courseGroup, [x2 - x1, 0.01, z2 - z1], [(x1 + x2) / 2, 0.005, (z1 + z2) / 2], "#4f8a63");
+  addFlat(courseGroup, x2 - x1, z2 - z1, [(x1 + x2) / 2, 0.005, (z1 + z2) / 2], TARGET);
   for (const line of course.lines) {
-    addBox(courseGroup, [line.width, 0.02, line.depth], [line.x, 0.01, line.z], "#ffffff");
+    addFlat(courseGroup, line.width, line.depth, [line.x, 0.01, line.z], PAINT);
   }
+  (course.detect ?? []).forEach((line, n) => {
+    const paint = course.lap && n === 0 ? PAINT : YELLOW;
+    for (let i = 1; i < line.length; i++) addStripe(courseGroup, line[i - 1], line[i], 0.12, paint);
+  });
+  if (course.lap) buildLap();
+  if (course.exam) addStripe(courseGroup, [x1, course.confirmZ], [x2, course.confirmZ], 0.15, PAINT);
   for (const wall of course.walls) {
-    addBox(courseGroup, [wall.width, wall.height, wall.depth], [wall.x, wall.height / 2, wall.z], "#a8a29a");
+    const box = addBox(courseGroup, [wall.width, wall.height, wall.depth], [wall.x, wall.height / 2, wall.z], "#ffffff");
+    box.material.map = concrete.clone();
+    box.material.map.repeat.set(wall.width / 2, wall.height / 2);   // 무늬 한 장이 2m
   }
-  for (const parked of course.parkedCars) {
-    const car = makeCar(courseGroup, "#9aa3ab");
+  course.parkedCars.forEach((parked, i) => {
+    const car = makeCar(courseGroup, CAR_COLORS[i % CAR_COLORS.length]);
     car.position.set(parked.x, 0, parked.z);
     car.rotation.y = parked.heading;
-  }
+  });
 
   // 그림과 충돌 검사가 같은 데이터를 쓴다
   obstacles = [
@@ -142,9 +530,19 @@ function loadCourse(id) {
 // ⑧ 키보드 (한글 입력 상태에서도 되도록 e.code 사용)
 const keys = new Set();
 let topView = true;
+let wideView = false;   // 넓게 보기
 addEventListener("keydown", (e) => {
   if (e.code.startsWith("Arrow") || e.code === "Space") e.preventDefault();
   if (!e.repeat && e.code === "KeyV") topView = !topView;
+  if (!e.repeat && e.code === "KeyZ") wideView = !wideView;
+  if (e.code === "Digit1") loadCourse("reverse");
+  if (e.code === "Digit2") loadCourse("parallel");
+  if (e.code === "Digit3") loadCourse("narrow");
+  if (e.code === "Digit4") loadCourse("exam");
+  if (e.code === "Digit5") loadCourse("lap");
+  const blink = { Comma: "left", Period: "right", KeyH: "hazard" }[e.code];
+  if (blink && !e.repeat) state.blink = state.blink === blink ? null : blink;   // 다시 누르면 끄기
+  if (e.code === "KeyF" && !e.repeat && state.speed === 0) state.brake = !state.brake;
   if (e.code === "KeyR") reset();
   if (e.code === "KeyP") showResult();
   if (!e.repeat && (e.code === "ArrowUp" || e.code === "ArrowDown")) resultBox.hidden = true;
@@ -188,6 +586,214 @@ function wallCorners({ x, z, width, depth }) {
   return [[x - w, z - d], [x + w, z - d], [x + w, z + d], [x - w, z + d]];
 }
 
+// 내 차 옆면에서 양옆 물체까지의 간격. 지나온 길에서 가장 좁았던 값을 기억한다
+function recordSideGaps() {
+  const back = CAR.rearOverhang, front = back - CAR.length;
+  const sin = Math.sin(state.heading), cos = Math.cos(state.heading);
+  // 주차장 좌표를 내 차 기준 좌표로 바꾸기
+  const toCar = ([x, z]) => {
+    const dx = x - state.x, dz = z - state.z;
+    return [dx * cos - dz * sin, dx * sin + dz * cos];
+  };
+  for (const obstacle of obstacles) {
+    const points = obstacle.map(toCar);
+    points.forEach(([ax, az], i) => {
+      const [bx, bz] = points[(i + 1) % points.length];
+      const near = Math.max(front, Math.min(az, bz)), far = Math.min(back, Math.max(az, bz));
+      if (near > far) return;                          // 내 차 옆에 있지 않은 변
+      for (const z of [near, far]) {
+        const x = az === bz ? ax : ax + (bx - ax) * (z - az) / (bz - az);
+        const gap = Math.abs(x) - CAR.width / 2;
+        if (x < 0) state.minLeft = Math.min(state.minLeft, gap);
+        else state.minRight = Math.min(state.minRight, gap);
+      }
+    });
+  }
+}
+
+// ⑨-2 기능시험 채점
+// 네 바퀴가 땅에 닿는 위치. 앞의 두 개가 뒷바퀴
+function wheelPoints() {
+  const sin = Math.sin(state.heading), cos = Math.cos(state.heading);
+  return [[-0.78, 0], [0.78, 0], [-0.78, -CAR.wheelbase], [0.78, -CAR.wheelbase]].map(
+    ([lx, lz]) => [state.x + lx * cos + lz * sin, state.z - lx * sin + lz * cos]
+  );
+}
+
+// 점에서 선분까지의 거리
+function distanceToLine([px, pz], [ax, az], [bx, bz]) {
+  const dx = bx - ax, dz = bz - az;
+  const t = Math.max(0, Math.min(1, ((px - ax) * dx + (pz - az) * dz) / (dx * dx + dz * dz)));
+  return Math.hypot(px - ax - t * dx, pz - az - t * dz);
+}
+
+function updateExam(dt) {
+  const exam = state.exam;
+  if (exam.done) return;
+  const wheels = wheelPoints();
+  const xs = carCorners(state.x, state.z, state.heading).map(([x]) => x);
+  const { gateX } = course;
+
+  if (!exam.started) exam.started = Math.max(...xs) > -gateX;   // 앞 범퍼가 들어오면 시작
+  if (!exam.started) return;
+  exam.time += dt;
+
+  // 타이어 폭 절반(10cm) + 선 폭 절반(6cm) 안이면 선을 밟은 것
+  const touching = wheels.some((wheel) => course.detect.some((line) =>
+    line.some((point, i) => i > 0 && distanceToLine(wheel, line[i - 1], point) < 0.16)));
+  if (touching && !exam.touching) exam.touches += 1;
+  exam.touching = touching;
+
+  // 뒷바퀴 두 개가 확인선에 닿은 채로 멈추고, 주차브레이크를 걸어야 한다
+  const onLine = wheels.slice(0, 2).every(([x, z]) => Math.abs(z - course.confirmZ) < 0.18 && Math.abs(x) < 1.5);
+  if (onLine) exam.confirmed = true;
+  if (onLine && state.brake) exam.braked = true;
+
+  // 들어갔다가 차 전체가 코스 밖으로 나오면 끝
+  if (exam.confirmed && (Math.min(...xs) > gateX || Math.max(...xs) < -gateX)) {
+    exam.done = true;
+    showExamResult();
+  }
+}
+
+function showExamResult() {
+  const { time, touches, confirmed, braked, done } = state.exam;
+  const penalties = [
+    [`선 접촉 ${touches}회`, touches * 10],
+    ["주차브레이크 안 함", braked ? 0 : 10],
+    [`시간 초과 (${Math.floor(time)}초)`, Math.floor(time / course.timeLimit) * 10],
+  ].filter(([, points]) => points > 0);
+  const score = Math.max(0, 100 - penalties.reduce((sum, [, points]) => sum + points, 0));
+
+  if (!done) {
+    resultBox.textContent = confirmed ? "확인선 통과! 이제 코스 밖으로 나가세요."
+      : "아직 확인선에 뒷바퀴가 닿지 않았어요.";
+  } else {
+    resultBox.textContent = `${score >= 80 ? "통과" : "연습이 더 필요해요"} · ${score}점\n` +
+      (penalties.map(([name, points]) => `${name} -${points}`).join("\n") || "감점 없음") +
+      `\n걸린 시간 ${Math.floor(time)}초`;
+  }
+  resultBox.hidden = false;
+}
+
+// 한 바퀴 채점
+// 신호 : 초록 12초, 노랑 3초, 빨강 12초를 반복
+function signalColor() {
+  const t = state.lap.clock % 27;
+  return t < 12 ? "green" : t < 15 ? "yellow" : "red";
+}
+
+function updateLap(dt) {
+  const lap = state.lap;
+  lap.clock += dt;
+  const signal = signalColor();
+  ["red", "yellow", "green"].forEach((color, i) => {
+    lampMeshs[i].material = color === signal ? LAMPS[i] : LAMP_OFF;
+  });
+  if(lap.done) return;
+
+  const wheels = wheelPoints();
+  const corners = carCorners(state.x, state.z, state.heading);
+  const frontX = Math.max(...corners.map(([x]) => x));            
+  const frontLeftX = Math.min(...corners.map(([x]) => x));
+  const kmh = Math.abs(state.speed) * 3.6;
+  const near = (lines, gap) => wheels.some((wheel) => lines.some((line) => 
+    line.some((point, i) => i > 0 && distanceToLine(wheel, line[i - 1], point) < gap)
+  ));
+
+  // 출발 : 왼쪽 깜빡이를 켜고 출발선을 넘어야 한다.
+  if(!lap.left && frontX > course.startX) {
+    lap.left = true;
+    if(state.blink !== "left") lap.penalties["출발 깜빡이 안 켬"] = 5;
+  }
+
+  // 차로 준수와 연석
+  const touching = near(course.detect, 0.16);
+  if(touching && !lap.touching) lap.touches += 1;
+  lap.touching = touching;
+  if(near(course.kerbs, 0.175)) return finishLap("바퀴가 연석에 닿음");
+  
+  // 가속 구간 : 한 번은 시속 20Km를 넘어야 하고, 다른 곳에서는 넘으면 안된다.
+  const [z1, z2] = course.accelZ;
+  const inAccel = state.x > 40 && state.z > z1 && state.z < z2;
+  if(inAccel) lap.topSpeed = Math.max(lap.topSpeed, kmh);
+  if(!lap.accel && state.x > 40 && state.z >= z2) {
+    lap.accel = true;
+    if(lap.topSpeed <= 20) lap.penalties["가속 구간 20Km/h 미달"] = 10;
+  }
+  const overNow = kmh > 20 && !inAccel;
+  if(overNow && !lap.overNow) lap.over += 1;
+  lap.overNow = overNow;
+
+  // 신호 교차로 : 빨간 불에 앞 범퍼가 정지선을 넘으면 실격
+  if(lap.accel && !lap.signal && state.z > 25 && frontLeftX < course.stopX) {
+    lap.signal = true;
+    if(signal === "red") return finishLap("신호 위반");
+  }
+
+  // 돌발 : 2초 안에 멈추고, 3초 안에 비상등 켜고, 끄고 출발한다.
+  if(lap.signal && !lap.sudden && state.x < -40 && state.z < lap.suddenZ) {
+    lap.sudden = { step: "stop", time: 0 };
+  }
+  if(lap.sudden) updateSudden(lap, dt);
+
+  // 종료 : 오른쪽 깜빡이를 켜고 종료선을 넘는다.
+  if(lap.sudden?.step === "end" && state.z < -25 && Math.sin(state.heading) < -0.7 && frontX > course.finishX) {
+    if(state.blink !== "right") lap.penalties["종료 깜빡이 안 켬"] = 5;
+    finishLap();
+  }
+}
+
+function updateSudden(lap, dt) {
+  const { sudden } = lap;
+  const fail = () => {lap.penalties["돌발 대응 실패"] = 10; };
+  sudden.time += dt;
+  if(sudden.step === "stop") {
+    if(sudden.time > 2) fail();
+    if(state.speed === 0) Object.assign(sudden, {step: "hazard", time: 0});
+    else if (sudden.time > 5) sudden.step = "end";      // 끝내 안 멈추면 감점하고 계속
+  } else if(sudden.step === "hazard") {
+    if(sudden.time > 3 || state.speed !== 0) fail();
+    if(state.blink === "hazard" || state.speed !== 0) sudden.step = "go";
+  } else if(sudden.step === "go" && state.speed !== 0) {
+    if(state.blink === "hazard") fail();
+    sudden.step = "end"; 
+  }
+}
+
+function finishLap(fail = "") {
+  Object.assign(state.lap, {done: true, fail});
+  showLapResult();
+}
+
+function showLapResult() {
+  const { touches, over, penalties, fail, done } = state.lap;
+  const list = Object.entries(penalties);
+  if (touches) list.push([`선 접촉 ${touches}회`, touches * 15]);
+  if (over) list.push([`속도 초과 ${over}회`, over * 3]);
+  const score = Math.max(0, 100 - list.reduce((sum, [, points]) => sum + points, 0));
+  const detail = list.map(([name, points]) => `${name} -${points}`).join("\n") || "감점 없음";
+
+  if (!done) resultBox.textContent = `지금까지 ${score}점\n${detail}`;
+  else if (fail) resultBox.textContent = `실격 · ${fail}`;
+  else resultBox.textContent = `${score >= 80 ? "통과" : "연습이 더 필요해요"} · ${score}점\n${detail}`;
+  resultBox.hidden = false;
+}
+
+// 지금 할 일을 알려주는 말
+function lapGuide() {
+  const { left, accel, signal, sudden, done } = state.lap;
+  if (done) return "끝! R로 다시";
+  if (sudden?.step === "stop") return "⚠ 돌발! 멈추세요 (Space)";
+  if (sudden?.step === "hazard") return "비상등 켜기 (H)";
+  if (sudden?.step === "go") return "비상등 끄고 출발";
+  if (!left) return "왼쪽 깜빡이(,) 켜고 출발";
+  if (!accel) return "파란 구간에서 A로 20km/h 넘기기";
+  if (!signal) return `신호 보고 지나가기 (${{ green: "초록", yellow: "노랑", red: "빨강" }[signalColor()]})`;
+  if (!sudden) return "돌발에 대비하기";
+  return "오른쪽 깜빡이(.) 켜고 종료선 통과";
+}
+
 // ⑩ 주차 판정
 function judgeParking() {
   const corners = carCorners(state.x, state.z, state.heading);
@@ -195,29 +801,41 @@ function judgeParking() {
   const zs = corners.map(([, z]) => z);
   const { x1, x2, z1, z2 } = course.bay;
 
-  // 주차선 중심에서 가장 가까운 모서리까지의 거리
-  let left = Math.min(...xs) - x1;
-  let right = x2 - Math.max(...xs);
-  const inside = left >= 0 && right >= 0 && Math.min(...zs) >= z1 && Math.max(...zs) <= z2;
+  // 칸의 네 변에서 가장 가까운 차 모서리까지의 거리
+  const toX1 = Math.min(...xs) - x1;
+  const toX2 = x2 - Math.max(...xs);
+  const toZ1 = Math.min(...zs) - z1;
+  const toZ2 = z2 - Math.max(...zs);
+  const inside = Math.min(toX1, toX2, toZ1, toZ2) >= 0;
 
-  // 앞으로 넣은 차는 운전자 기준 왼쪽과 오른쪽이 반대
-  if (Math.cos(state.heading) < 0) [left, right] = [right, left];
+  const sin = Math.sin(state.heading), cos = Math.cos(state.heading);
+  const degrees = (value) => Math.asin(Math.min(1, Math.abs(value))) * 180 / Math.PI;
 
-  const tilt = Math.asin(Math.abs(Math.sin(state.heading))) * 180 / Math.PI;
-  return { inside, left, right, tilt };
+  if (course.passing) {
+    return { inside, tilt: degrees(cos), gaps: { "왼쪽 최소": state.minLeft, "오른쪽 최소": state.minRight } };
+  }
+  if (course.curb) {
+    const [front, back] = sin < 0 ? [toX2, toX1] : [toX1, toX2];   // 차가 보는 쪽이 앞
+    return { inside, tilt: degrees(cos), gaps: { 연석: toZ2, 앞: front, 뒤: back } };
+  }
+  const [left, right] = cos > 0 ? [toX1, toX2] : [toX2, toX1];
+  return { inside, tilt: degrees(sin), gaps: { 왼쪽: left, 오른쪽: right } };
 }
-
+// 결과 표시
 function showResult() {
-  const { inside, left, right, tilt } = judgeParking();
+  if (course.exam) return showExamResult();
+  if(course.lap) return showLapResult();
+  const { inside, tilt, gaps } = judgeParking();
   if (state.speed !== 0) {
     resultBox.textContent = "차를 먼저 멈춰 주세요.";
   } else if (!inside) {
     resultBox.textContent = "아직 칸 안에 다 들어오지 않았어요.";
   } else {
-    const cm = (meters) => Math.round(meters * 100);
+    const gapText = Object.entries(gaps)
+      .map(([name, meters]) => `${name} ${Math.round(meters * 100)}cm`)
+      .join(" · ");
     resultBox.textContent =
-      `주차 성공!\n왼쪽 ${cm(left)}cm · 오른쪽 ${cm(right)}cm\n` +
-      `기울기 ${tilt.toFixed(1)}° · 충돌 ${state.hits}회`;
+      `${course.passing ? "통과" : "주차"} 성공!\n${gapText}\n기울기 ${tilt.toFixed(1)}° · 충돌 ${state.hits}회`;
   }
   resultBox.hidden = false;
 }
@@ -228,13 +846,18 @@ function moveToward(value, target, step) {
 }
 
 function update(dt) {
-  const turn = keys.has("ArrowLeft") - keys.has("ArrowRight");
+  const adjusting = selected >= 0 && !topView;   // 거울을 맞추는 중이면 운전하지 않는다
+  const turn = adjusting ? 0 : keys.has("ArrowLeft") - keys.has("ArrowRight");
   const limit = MAX_STEER;
   state.steer = Math.max(-limit, Math.min(limit, state.steer + turn * 0.6 * dt));
 
-  const gas = keys.has("ArrowUp") - keys.has("ArrowDown");
+  const gas = adjusting || state.brake ? 0 : keys.has("ArrowUp") - keys.has("ArrowDown");
   if (keys.has("Space")) state.speed = moveToward(state.speed, 0, 5 * dt);
-  else state.speed = moveToward(state.speed, gas * MAX_SPEED, 1.5 * dt);
+  else {
+    // 한 바퀴 코스는 평소 시속 15km, A를 누르면 25km까지
+    const top = course.lap && gas > 0 ? (keys.has("KeyA") ? 25 : 15) / 3.6 : MAX_SPEED;
+    state.speed = moveToward(state.speed, gas * top, 1.5 * dt);
+  }
 
   // 다음 위치를 먼저 계산해 보고, 안 부딪힐 때만 옮긴다
   const heading = state.heading + (state.speed / CAR.wheelbase) * Math.tan(state.steer) * dt;
@@ -250,12 +873,15 @@ function update(dt) {
     }
   } else {
     Object.assign(state, { x, z, heading });
+    if (course.passing) recordSideGaps();
     // 부딪힌 자리에서 20cm 넘게 벗어나면 충돌 상태 해제
     if (state.hitAt && Math.hypot(x - state.hitAt.x, z - state.hitAt.z) > 0.2) {
       state.hitAt = null;
     }
   }
 
+  if (course.exam) updateExam(dt);
+  if (course.lap) updateLap(dt);
   myCar.position.set(state.x, 0, state.z);
   myCar.rotation.y = state.heading;
 }
@@ -279,6 +905,15 @@ function lookAround() {
   driverCamera.rotation.set(-0.12, angle * Math.PI / 180, 0);
 }
 
+// 위에서 보는 카메라와 햇빛이 내 차를 따라다닌다
+function followCar() {
+  topCamera.position.set(state.x, 20, state.z + 2.5);   // 아래 안내 띠에 칸이 가리지 않게
+  topCamera.zoom = wideView ? 0.5 : 1;
+  topCamera.updateProjectionMatrix();
+  sun.position.set(state.x - 8, 14, state.z - 7);
+  sun.target.position.set(state.x, 0, state.z);
+}
+
 function resize() {
   const ratio = innerWidth / innerHeight;
   const half = Math.max(7, 9 / ratio);   // 위에서 볼 때 세로로 보이는 범위의 절반
@@ -295,6 +930,76 @@ function resize() {
 addEventListener("resize", resize);
 resize();
 
+// 사이드 미러 : 뒤를 찍은 화면을 좌우로 뒤집어 보여준다.
+const MIRROR = { width: 0.24, ratio: 1.6, outward: 9, down: 11};
+const screenCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
+
+function makeMirror(side, frameId) {
+  const camera = new THREE.PerspectiveCamera(34, MIRROR.ratio, 0.05, 100);
+  camera.position.set(side * 1.0, 1.0, -2.0);
+  camera.rotation.order = "YXZ";
+  camera.rotation.y = Math.PI + side * MIRROR.outward * Math.PI / 180;
+  camera.rotation.x = -MIRROR.down * Math.PI / 180;
+  myCar.add(camera);
+
+  const target = new THREE.WebGLRenderTarget(640, 400, { type: THREE.HalfFloatType, samples: 4});
+  target.texture.wrapS = THREE.RepeatWrapping;
+  target.texture.repeat.x = -1;  // 좌우 반전 
+  const glass = new THREE.Scene();
+  glass.add(new THREE.Mesh(
+    new THREE.PlaneGeometry(2, 2),
+    new THREE.MeshBasicMaterial({ map: target.texture})
+  ));
+  return { side, camera, target, glass, frame: document.getElementById(frameId)};
+}
+const mirrors = [makeMirror(-1, "mirrorLeft"), makeMirror(1, "mirrorRight")];
+
+function drawMirrors() {
+  for (const mirror of mirrors) mirror.frame.hidden = topView;
+  if(topView) return;
+
+  const w = Math.min(320, innerWidth * MIRROR.width);
+  const h = w / MIRROR.ratio;
+  for( const { side, camera, target, glass, frame } of mirrors) {
+    const x = side < 0 ? 16 : innerWidth - 16 -w;
+    const y = innerHeight - 16 - h;     //WebGL은 아래쪽이 0
+    Object.assign(frame.style, { left: `${x}px`, width: `${w}px`, height: `${h}px`});
+
+    renderer.setRenderTarget(target);   // 1. 뒤쪽 풍경을 따로 그리고
+    renderer.render(scene, camera);
+    renderer.setRenderTarget(null);     // 2. 화면 구석에 붙인다.
+    renderer.setViewport(x, y, w, h);
+    renderer.setScissor(x, y, w, h);
+    renderer.setScissorTest(true);
+    renderer.render(glass, screenCamera);
+    renderer.setScissorTest(false);
+  }
+  renderer.setViewport(0, 0, innerWidth, innerHeight);
+}
+
+// 사이드 미러 맞추기 : M으로 거울 고르고 I, J, K, L로 각도를 바꾼다.
+const RAD = Math.PI / 180;
+let selected = -1; // -1 선택 안함, 0 왼쪽 거울, 1 오른쪽 거을
+
+addEventListener("keydown", (e) => {
+  const picked = { KeyN: 0, KeyM: 1 }[e.code];    // N : 왼쪽, M : 오른쪽
+  if(picked === undefined || e.repeat || topView) return;
+  selected = selected === picked ? -1 : picked;     // 같은 키를 다시 누르면 해제
+  mirrors.forEach((mirror, i) => {
+    mirror.frame.style.borderColor = i === selected ? "#ffc107" : "";
+  });
+});
+
+function adjustMirror(dt) {
+  if(selected < 0 || topView) return;
+  const { rotation } = mirrors[selected].camera;
+  const step = 10 * RAD * dt;     // 1초에 10도
+  const turn = keys.has("ArrowRight") - keys.has("ArrowLeft");
+  const tilt = keys.has("ArrowUp") - keys.has("ArrowDown");
+  rotation.y = THREE.MathUtils.clamp(rotation.y + turn * step, Math.PI - 30 * RAD, Math.PI + 30 * RAD);
+  rotation.x = THREE.MathUtils.clamp(rotation.x + tilt * step, -30 * RAD, 10 * RAD);
+}
+
 // ⑬ 계기판
 const hud = document.getElementById("hud");
 const wheel = document.getElementById("wheel");
@@ -302,10 +1007,22 @@ const statusText = document.getElementById("status");
 function drawHud() {
   const degrees = Math.round(state.steer * 180 / Math.PI * STEER_RATIO);
   wheel.style.transform = `rotate(${-degrees}deg)`;
+  steeringWheel.rotation.z = degrees * Math.PI / 180;
   const side = degrees > 0 ? "왼쪽" : degrees < 0 ? "오른쪽" : "가운데";
   const kmh = Math.abs(state.speed * 3.6).toFixed(1);
   statusText.textContent = `핸들 ${side} ${Math.abs(degrees)}° · ${kmh}km/h · 충돌 ${state.hits}회`;
-  hud.style.background = state.hitAt ? "rgba(190, 30, 30, 0.9)" : "";
+  if (course.exam) {
+    const { time, touches, confirmed } = state.exam;
+    document.getElementById("course").textContent =
+      `${course.name} ${Math.floor(time)}초 · 선 접촉 ${touches} · 확인선 ${confirmed ? "통과" : "전"}` +
+      (state.brake ? " · 주차브레이크" : "");
+  }
+  if (course.lap) document.getElementById("course").textContent = lapGuide();
+  const lit = performance.now() % 800 < 400;   // 깜빡깜빡
+  document.getElementById("blink").textContent =
+    state.blink && lit ? { left: " ◀", right: " ▶", hazard: " ◀ ▶" }[state.blink] : "";
+  const alarm = state.hitAt || state.exam.touching || state.lap.touching || state.lap.sudden?.step === "stop";
+  hud.style.background = alarm ? "rgba(190, 30, 30, 0.9)" : "";
 }
 
 // ⑭ 시작하고 매 프레임 반복
@@ -316,9 +1033,13 @@ renderer.setAnimationLoop(() => {
   const dt = Math.min((now - last) / 1000, 0.05);
   last = now;
   update(dt);
+  followCar();
   lookAround();
+  adjustMirror(dt);
   drawHud();
+  renderer.shadowMap.needsUpdate = true;
   renderer.render(scene, topView ? topCamera : driverCamera);
+  drawMirrors();
 });
 </script>
 </body>
