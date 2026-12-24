@@ -15,11 +15,19 @@
             white-space: pre-line; background: rgba(0, 0, 0, 0.8); color: white; }
   .mirror { position: fixed; top: 16px; box-sizing: border-box;
             border: 6px solid #15181a; }
+  #help { position: fixed; top: 50%; left: 50%; transform: translate(-50%, -50%); z-index: 1;
+          display: flex; gap: 32px; padding: 20px 28px; border-radius: 8px; font-size: 14px;
+          white-space: nowrap; line-height: 2; background: rgba(0, 0, 0, 0.88); color: white; }
+  #help[hidden] { display: none; }
+  #help b { color: #ffc107; }
+  kbd { display: inline-block; min-width: 18px; padding: 0 6px; margin-right: 8px; border-radius: 4px;
+        text-align: center; line-height: 1.5; background: #444; }
   #blink { color: #ffc107; font-weight: bold; }
 </style>
 </head>
 <body>
 <div id="result" hidden></div>
+<div id="help" hidden></div>
 <div class="mirror" id="mirrorLeft"></div>
 <div class="mirror" id="mirrorRight"></div>
 <div id="hud">
@@ -27,8 +35,7 @@
     <circle cx="32" cy="32" r="26"/><path d="M6 32H58M32 32V58"/>
   </svg>
   <div><b id="course"></b><span id="blink"></span><div id="status"></div></div>
-  <div>1 후진 주차 · 2 평행 주차 · 3 좁은 길 · 4 직각주차 · 5 한 바퀴 · ↑ 전진 · ↓ 후진 · ←→ 핸들 · Space 브레이크 · C 핸들 바로 · V 시점 전환 · Z 넓게 보기 · R 처음부터 · P 주차 완료 · F 주차브레이크 · A 가속 · , 왼쪽 깜빡이 · . 오른쪽 깜빡이 · H 비상등
-    · (운전석) Q 왼쪽 · E 오른쪽 · B 뒤 보기 · N 왼쪽 거울 · M 오른쪽 거울(방향키로 맞추기)</div>
+  <div id="guide"></div>
 </div>
 <script type="importmap">
   { "imports": {
@@ -40,12 +47,18 @@
 // ① 불러오기
 import * as THREE from "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js";
 import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+import { mergeGeometries } from "three/addons/utils/BufferGeometryUtils.js";
+import { corner, HILL, hillHeight, HILL_XS, loopLine } from "./js/road.js";
+import { buildings, getCity } from "./js/city.js";
+import { startTraffic, trafficBoxes, updateTraffic } from "./js/traffic.js";
+import { addGrain, asphalt, concrete, makeCanvas, paintTexture, sky } from "./js/textures.js";
 
 // ② 실제 치수 (단위: m)
-const CAR = { width: 1.8, length: 4.5, wheelbase: 2.7, rearOverhang: 0.9 };
+const CAR = { width: 1.855, length: 4.765, wheelbase: 2.75, rearOverhang: 1.05 };   // 준중형 세단 크기
 const EYE = { x: -0.37, y: 1.2, z: -1.6 };   // 뒷바퀴 축 기준 운전자 눈 위치
 const MAX_STEER = 35 * Math.PI / 180;        // 앞바퀴 최대 각도
-const STEER_RATIO = 15;                      // 앞바퀴 1도 = 핸들 15도
+const WHEEL_TURNS = 2;                       // 핸들을 한쪽으로 끝까지 돌리면 2바퀴
+const WHEEL_SPEED = 1.25;                    // 핸들을 돌리는 빠르기 (1초에 1.25바퀴)
 const MAX_SPEED = 1.5;                       // 초속 1.5m (약 5km/h)
 
 // ③ 코스 데이터: 새 코스는 여기에 추가한다
@@ -59,23 +72,6 @@ function carPair(x, middle) {
   return [
     { x: x - 1.35, z: middle + side, heading: -Math.PI / 2 },   // 오른쪽 차 (같은 방향)
     { x: x + 1.35, z: middle - side, heading: Math.PI / 2 },    // 왼쪽 차 (반대 방향)
-  ];
-}
-
-// 둥근 모퉁이를 짧은 직선 여러 개로 나눈 점들 (중심 x, z, 시작 각도, 끝 각도, 반경 1m)
-function corner(x, z, from, to, radius = 1) {
-  return Array.from({ length: 9 }, (_, i) => {
-    const angle = (from + (to - from) * i / 8) * Math.PI / 180;
-    return [x + Math.cos(angle) * radius, z + Math.sin(angle) * radius];
-  });
-}
-
-// 한 바퀴 도는 길의 선 . 교차로가 있는 아래쪽 가운데 15m는 비워 둔다
-function loopLine(halfX, halfZ, radius) {
-  const x = halfX - radius, z = halfZ - radius;
-  return [
-    [-7.5, halfZ], ...corner(-x, z, 90, 180, radius), ...corner(-x, -z, 180, 270, radius),
-      ...corner(x, -z, 270, 360, radius), ...corner(x, z, 0, 90, radius), [7.5, halfZ],
   ];
 }
 
@@ -103,9 +99,9 @@ const COURSES = {
     curb: true,                                           // 연석 기준으로 판정
     start: { x: -5, z: -1.2, heading: -Math.PI / 2 },     // 길에서 오른쪽을 보고 출발
     bay: { x1: -3.75, x2: 3.75, z1: 0, z2: 2.5 },         // 목표 칸 (길이 7.5m, 폭 2.5m)
-    parkedCars: [-18.35, -12.85, -7.35, 4.65, 10.15, 15.65].map(
-      (x) => ({ x, z: 1.5, heading: -Math.PI / 2 })
-    ),
+    parkedCars: [0, 1, 2].flatMap((i) => [                // 칸의 앞뒤로 5.5m마다 세 대씩
+      -3.75 - (CAR.length - CAR.rearOverhang) - i * 5.5, 3.75 + CAR.rearOverhang + i * 5.5,
+    ]).map((x) => ({ x, z: 1.5, heading: -Math.PI / 2 })),
     walls: [{ x: 0, z: 2.6, width: 50, depth: 0.2, height: 0.15 }],   // 연석
     lines: [
       { x: 0, z: 0, width: 50, depth: 0.1 },
@@ -142,10 +138,12 @@ const COURSES = {
     confirmZ: 3.8,                                        // 확인선: 차고 끝에서 1m 앞
     gateX: 6.3,                                           // 코스가 시작하고 끝나는 곳
     timeLimit: 120,
+    hint: "F 주차브레이크",                               // 아래 띠에 보여줄 이 코스만의 키
   },
   lap: {
     name: "한 바퀴",
     lap: true,                                            // 출발부터 종료까지 채점
+    hint: ", 왼쪽 깜빡이 · . 오른쪽 깜빡이 · H 비상등 · A 가속",
     start: { x: -31.6, z: -32.5, heading: -Math.PI / 2 },
     bay: { x1: 0, x2: 0, z1: 0, z2: 0 },                  // 주차 칸 없음
     parkedCars: [], walls: [], lines: [],
@@ -156,11 +154,15 @@ const COURSES = {
       [[7.5, 31], ...corner(7.5, 27, 90, 180, 4), [3.5, 15]], [[-7.5, 31], ...corner(-7.5, 27, 90, 0, 4), [-3.5, 15]],
       [[7.5, 37], ...corner(7.5, 41, 270, 180, 4), [3.5, 50]], [[-7.5, 37], ...corner(-7.5, 41, -90, 0, 4), [-3.5, 50]],
     ],
+    city: true,                                           // 도시와 신호등이 있는 코스
+    hill: true,
     startX: -27.5, finishX: -33.5,                        // 출발선, 종료선
     accelZ: [-20, 20],                                    // 가속 구간 40m
     stopX: 12.65,                                         // 정지선 (횡단보도 2m 앞)
   },
 };
+// 자유 주행: 한 바퀴 코스의 길을 그대로 쓰고 채점만 뺀다
+COURSES.free = { ...COURSES.lap, name: "자유 주행", lap: false, free: true };
 
 // ④ 화면, 장면, 조명
 const renderer = new THREE.WebGLRenderer({ antialias: true });
@@ -179,9 +181,9 @@ scene.environmentIntensity = 0.4;
 const sun = new THREE.DirectionalLight("#fff3e0", 2);
 sun.position.set(-8, 14, -7);
 sun.castShadow = true;
-sun.shadow.mapSize.set(2048, 2048);
-sun.shadow.normalBias = 0.03;
-Object.assign(sun.shadow.camera, { left: -20, right: 20, top: 20, bottom: -20, near: 1, far: 40 });
+sun.shadow.mapSize.set(4096, 4096);
+sun.shadow.normalBias = 0.05;
+Object.assign(sun.shadow.camera, { left: -32, right: 32, top: 32, bottom: -32, near: 1, far: 110 });
 scene.add(sun, sun.target);
 
 // ⑤ 상자 만들기 도우미 (paint가 true면 자동차 도장처럼 반짝임)
@@ -200,79 +202,6 @@ function addBox(parent, [w, h, d], [x, y, z], color, paint = false) {
   return mesh;
 }
 
-// ⑤-2 질감: 이미지 파일 없이 캔버스에 직접 그린다
-function makeCanvas(width, height, draw) {
-  const canvas = document.createElement("canvas");
-  canvas.width = width;
-  canvas.height = height;
-  draw(canvas.getContext("2d"), width, height);
-  const texture = new THREE.CanvasTexture(canvas);
-  texture.colorSpace = THREE.SRGBColorSpace;
-  texture.wrapS = texture.wrapT = THREE.RepeatWrapping;
-  texture.anisotropy = 8;   // 비스듬히 봐도 덜 흐리게
-  return texture;
-}
-
-// 점마다 밝기를 조금씩 다르게 해서 거친 표면처럼 보이게 한다
-function addGrain(ctx, w, h, strength) {
-  const image = ctx.getImageData(0, 0, w, h);
-  for (let i = 0; i < image.data.length; i += 4) {
-    const shift = (Math.random() - 0.5) * strength;
-    for (let c = 0; c < 3; c++) image.data[i + c] += shift;
-  }
-  ctx.putImageData(image, 0, 0);
-}
-
-// 흐릿한 얼룩. 가장자리를 넘으면 반대쪽에도 그려서 이음새를 없앤다
-function addBlot(ctx, w, h, x, y, radius, color) {
-  for (const dx of [-w, 0, w]) {
-    for (const dy of [-h, 0, h]) {
-      const glow = ctx.createRadialGradient(x + dx, y + dy, 0, x + dx, y + dy, radius);
-      glow.addColorStop(0, color);
-      glow.addColorStop(1, "rgba(0, 0, 0, 0)");
-      ctx.fillStyle = glow;
-      ctx.fillRect(x + dx - radius, y + dy - radius, radius * 2, radius * 2);
-    }
-  }
-}
-
-const asphalt = makeCanvas(1024, 1024, (ctx, w, h) => {
-  ctx.fillStyle = "#5f6265";
-  ctx.fillRect(0, 0, w, h);
-  for (let i = 0; i < 40; i++) {
-    const color = i % 3 ? "rgba(30, 32, 34, 0.05)" : "rgba(190, 190, 185, 0.05)";
-    addBlot(ctx, w, h, Math.random() * w, Math.random() * h, 80 + Math.random() * 180, color);
-  }
-  addGrain(ctx, w, h, 60);
-});
-
-const concrete = makeCanvas(512, 512, (ctx, w, h) => {
-  ctx.fillStyle = "#a9a59d";
-  ctx.fillRect(0, 0, w, h);
-  for (let i = 0; i < 25; i++) {
-    addBlot(ctx, w, h, Math.random() * w, Math.random() * h, 30 + Math.random() * 90, "rgba(60, 56, 50, 0.12)");
-  }
-  addGrain(ctx, w, h, 30);
-});
-
-// 군데군데 벗겨진 흰 페인트
-const paintTexture = makeCanvas(512, 512, (ctx, w, h) => {
-  ctx.fillStyle = "#dcdcd6";
-  ctx.fillRect(0, 0, w, h);
-  ctx.globalCompositeOperation = "destination-out";   // 칠한 곳을 지우기
-  for (let i = 0; i < 2600; i++) {
-    ctx.globalAlpha = Math.random();
-    ctx.fillRect(Math.random() * w, Math.random() * h, 1 + Math.random() * 5, 1 + Math.random() * 7);
-  }
-});
-
-const sky = makeCanvas(1024, 512, (ctx, w, h) => {
-  const gradient = ctx.createLinearGradient(0, 0, 0, h / 2);
-  gradient.addColorStop(0, "#5f93c4");
-  gradient.addColorStop(1, "#cfd9df");                // 지평선은 안개와 같은 색
-  ctx.fillStyle = gradient;
-  ctx.fillRect(0, 0, w, h);
-});
 sky.mapping = THREE.EquirectangularReflectionMapping;
 scene.background = sky;
 
@@ -298,32 +227,67 @@ function addFlat(parent, width, depth, [x, y, z], material, tile = 1) {
 
 
 
-// 두 점을 잇는 선 긋기
-function addStripe(parent, [ax, az], [bx, bz], width, material) {
+// 땅의 높이. 경사로는 한 바퀴 코스의 위쪽 직선에만 있다.
+function groundHeight(x, z) {
+  return course?.hill && z < -25 ? hillHeight(x) : 0;
+}
+
+// 두 점을 잇는 선 긋기. extra는 이음새를 덮으려고 더 긋는 길이
+function addStripe(parent, [ax, az], [bx, bz], width, material, extra = width / 2) {
   const stripe = new THREE.Group();
-  stripe.position.set((ax + bx) / 2, 0, (az + bz) / 2);
-  stripe.rotation.y = Math.atan2(bx - ax, bz - az);
-  addFlat(stripe, width, Math.hypot(bx - ax, bz - az) + width / 2, [0, 0.012, 0], material);
+  const length = Math.hypot(bx - ax, bz - az), ha = groundHeight(ax, az), hb = groundHeight(bx, bz);
+  stripe.position.set((ax + bx) / 2, (ha + hb) / 2, (az + bz) / 2);
+  stripe.rotation.set(-Math.atan2(hb - ha, length), Math.atan2(bx - ax, bz - az), 0, "YXZ");
+  addFlat(stripe, width, Math.hypot(length, hb - ha) + extra, [0, 0.012, 0], material);
   parent.add(stripe);
 }
 
-addFlat(scene, 200, 200, [0, 0, 0], ASPHALT, 8);   // 바닥
+addFlat(scene, 600, 600, [0, 0, 0], ASPHALT, 8);   // 바닥
 
 // 한 바퀴 코스의 연석, 출발선, 횡단보도, 신호등
 const LAMPS = ["#ff3b30", "#ffc107", "#34d058"].map((color) => new THREE.MeshBasicMaterial({color}));
 const LAMP_OFF = new THREE.MeshBasicMaterial({color: "#22262a"});
 const lampMeshs = [];
 
+// 경사로의 길과 양옆 방호벽
+function buildHill() {
+  const road = new THREE.PlaneGeometry(1, 7, HILL_XS.length - 1, 1).rotateX(-Math.PI / 2);
+  const p = road.attributes.position, uv = road.attributes.uv;
+  for(let i = 0; i < p.count; i++) {
+    const x = HILL_XS[i % HILL_XS.length], z = p.getZ(i) - 34;
+    p.setXYZ(i, x, hillHeight(x) + 0.004, z);
+    uv.setXY(i, x / 8, z / 8);
+  }
+  road.computeVertexNormals();
+  addPart(courseGroup, road, ASPHALT);
+
+  const side = new THREE.Shape([[HILL.from, 0], ...HILL_XS.map((x) => [x, hillHeight(x) + 0.5]), [HILL.to, 0]]
+    .map(([x, y]) => new THREE.Vector2(x, y))
+  );
+  const texture = concrete.clone();
+  texture.repeat.set(0.3, 0.3);
+  const material = new THREE.MeshStandardMaterial({ map: texture, roughness: 0.9 });
+  for(const z of [-30.55, -37.6]) {
+    addPart(courseGroup, new THREE.ExtrudeGeometry(side, { depth: 0.15, bevelEnabled: false}), material, 0, 0, z);
+  }
+
+  const [z1, z2] = HILL.zone, middle = -32.5;
+  addStripe(courseGroup, [z1 + 0.15, middle], [z2 - 0.15, middle], 2.6, TARGET, 0);         // 정지 구간
+  for(const x of HILL.zone) addStripe(courseGroup, [x - 0.15, middle], [x + 0.15, middle], 2.8, PAINT, 0);
+}
+
 function buildLap() {
+  buildHill();
   for(const line of course.marks) {
     for(let i = 1; i < line.length; i++) addStripe(courseGroup, line[i - 1], line[i], 0.12, PAINT);
   }
   for(const line of course.kerbs) {
     for(let i = 1; i < line.length; i++) {
       const [ax, az] = line[i - 1], [bx, bz] = line[i];
-      const kerb = addBox(courseGroup, [0.15, 0.12, Math.hypot(bx - ax, bz - az) + 0.05], 
-        [(ax + bx) / 2, 0.06, (az + bz) / 2], "#b9b4a8");
-        kerb.rotation.y = Math.atan2(bx - ax, bz - az);
+      const length = Math.hypot(bx - ax, bz - az), ha = groundHeight(ax, az), hb = groundHeight(bx, bz);
+      const kerb = addBox(courseGroup, [0.15, 0.12, Math.hypot(length, hb - ha) + 0.05],
+      [(ax + bx) / 2, (ha + hb) / 2 + 0.06, (az + bz) / 2], "#b9b4a8");
+      kerb.rotation.set(-Math.atan2(hb - ha, length), Math.atan2(bx - ax, bz - az), 0, "YXZ"); 
     }
   }
   for(const x of [course.startX, course.finishX]) addStripe(courseGroup, [x, -31.1], [x, -33.9], 0.5, PAINT);
@@ -344,65 +308,241 @@ function buildLap() {
   }
 }
 
-// 자동차 : 원점은 뒷바퀴 축의 가운데, 앞쪽은 -z
-// 옆모습(앞으로 U, 위로 Y)을 그린 뒤 차폭만큼 밀어내 입체로 만든다.
-function extrudeSide(shape, width, bevel) {
-  const geometry = new THREE.ExtrudeGeometry(shape, {
-    depth: width - bevel * 2, curveSegments: 24, bevelSegments: 4,
-    bevelThickness: bevel, bevelSize: bevel, bevelOffset: -bevel,
+// ⑥ 자동차: 원점은 뒷바퀴 축의 가운데, 앞쪽은 -z
+// 특정 모델이 아닌 가상의 준중형 세단. u는 뒷바퀴 축에서 앞으로 잰 거리(m)
+const REAR = -CAR.rearOverhang, FRONT = CAR.length - CAR.rearOverhang;
+const WHEEL = { radius: 0.325, x: 0.815, arch: 0.385 };
+
+// 점들 사이를 부드럽게 이은 값 찾기: [[위치, 값], ...]
+function smooth(points, u) {
+  let i = 0;
+  while (i < points.length - 2 && u > points[i + 1][0]) i++;
+  const slope = (k) => {
+    const a = points[Math.max(0, k - 1)], b = points[Math.min(points.length - 1, k + 1)];
+    return (b[1] - a[1]) / (b[0] - a[0]);
+  };
+  const [u0, y0] = points[i], [u1, y1] = points[i + 1];
+  const d = u1 - u0, t = Math.max(0, Math.min(1, (u - u0) / d));
+  return y0 * (1 + 2 * t) * (1 - t) ** 2 + slope(i) * d * t * (1 - t) ** 2
+    + y1 * t * t * (3 - 2 * t) + slope(i + 1) * d * t * t * (t - 1);
+}
+
+// 옆에서 본 윤곽선 (위치, 높이)
+const BODY_TOP = [[REAR, 0.85], [-1.02, 0.94], [-0.93, 0.975], [-0.5, 0.97], [0.3, 0.935], [1.3, 0.915], [2.3, 0.9],
+  [2.8, 0.855], [3.3, 0.785], [3.55, 0.725], [3.66, 0.65], [FRONT, 0.53]];
+const BODY_BOTTOM = [[REAR, 0.25], [-0.95, 0.215], [-0.7, 0.2], [3.3, 0.19], [3.6, 0.19], [FRONT, 0.215]];
+const ROOF = [[-0.72, 0.965], [-0.45, 1.115], [-0.15, 1.275], [0.2, 1.385], [0.7, 1.425], [1.1, 1.41],
+  [1.45, 1.345], [1.8, 1.205], [2.1, 1.055], [2.42, 0.895]];
+
+function bodyBottom(u) {
+  let y = smooth(BODY_BOTTOM, u);
+  for (const wheel of [0, CAR.wheelbase]) {
+    const d = u - wheel;
+    if (Math.abs(d) < WHEEL.arch) y = Math.max(y, WHEEL.radius + Math.sqrt(WHEEL.arch ** 2 - d * d));   // 바퀴 자리
+  }
+  return y;
+}
+
+// 차체 표면의 점. s는 단면을 따라 0(위쪽 가운데)에서 1(옆면 아래)까지
+function bodyPoint(u, s) {
+  const front = Math.max(0, (u - 2.75) / (FRONT - 2.75)), rear = Math.max(0, (-0.3 - u) / (-0.3 - REAR));
+  const round = (t) => 1 - Math.sqrt(Math.max(0, 1 - t ** 5));
+  const half = CAR.width / 2 * (1 - 0.26 * round(front) - 0.18 * round(rear));   // 앞뒤 모서리는 둥글게
+  const top = smooth(BODY_TOP, u), bottom = bodyBottom(u), edge = top - 0.1;
+  const sideX = (y) => {
+    const door = Math.exp(-(((u - 1.35) / 0.75) ** 4));
+    return half * (1 - 0.05 * Math.max(0, (0.6 - y) / 0.4) ** 2 - 0.22 * Math.max(0, y - 0.62) ** 1.4)
+      - 0.012 * door * Math.exp(-(((y - 0.44) / 0.09) ** 2)) - 0.006 * Math.exp(-(((y - 0.7) / 0.025) ** 2));
+  };
+  const cornerX = sideX(edge);
+  if (s < 0.4) {                                                              // 보닛과 트렁크 윗면
+    const t = s / 0.4;
+    return [cornerX * 0.86 * t, top - 0.022 * t * t, u];
+  }
+  if (s < 0.6) {                                                              // 어깨의 둥근 모서리
+    const t = (s - 0.4) / 0.2, a = (1 - t) ** 2, b = 2 * t * (1 - t), c = t * t;
+    return [cornerX * (0.86 * a + b + c), (top - 0.022) * a + (top - 0.035) * b + edge * c, u];
+  }
+  const y = edge + (Math.min(bottom, edge - 0.005) - edge) * (s - 0.6) / 0.4;   // 옆면
+  return [sideX(y), y, u];
+}
+
+// 유리창과 지붕이 있는 윗부분 표면
+function cabinPoint(u, s) {
+  const roof = smooth(ROOF, u), belt = smooth(BODY_TOP, u) - 0.03;
+  const halfAt = (y) => 0.8 - Math.max(0, y - 0.93) * 0.4;                     // 위로 갈수록 좁게
+  const low = Math.max(belt, roof - 0.06), cornerX = halfAt(low);
+  let x, y;
+  if (s < 0.5) {
+    const t = s / 0.5;
+    [x, y] = [cornerX * 0.88 * t, roof - 0.02 * t * t];
+  } else if (s < 0.62) {
+    const t = (s - 0.5) / 0.12, a = (1 - t) ** 2, b = 2 * t * (1 - t), c = t * t;
+    [x, y] = [cornerX * (0.88 * a + b + c), (roof - 0.02) * a + (roof - 0.025) * b + low * c];
+  } else {
+    y = low + (belt - low) * (s - 0.62) / 0.38;
+    x = halfAt(y);
+  }
+  const bend = Math.max(0, Math.min(1, (u - 1.2) / 0.5)) * 0.13 - Math.max(0, Math.min(1, (0.1 - u) / 0.4)) * 0.08;
+  return [x, y, u - bend * (x / 0.8) ** 2];                                    // 앞뒤 유리는 둥글게 휜다
+}
+
+// 표면에서 u, s 범위만 잘라 좌우 양쪽 면으로 만든다. lift만큼 띄우면 덧붙인 부품이 된다
+function makeSkin(point, us, ss, lift = 0) {
+  const parts = [1, -1].map((side) => {
+    const position = [], index = [];
+    for (const u of us) {
+      for (const s of ss) {
+        const [x, y, along] = point(u, s);
+        position.push(side * x, y, -along);
+      }
+    }
+    for (let i = 0; i < us.length - 1; i++) {
+      for (let j = 0; j < ss.length - 1; j++) {
+        const a = i * ss.length + j, b = a + ss.length;
+        if (side > 0) index.push(a, a + 1, b, b, a + 1, b + 1);
+        else index.push(a, b, a + 1, b, b + 1, a + 1);
+      }
+    }
+    const geometry = new THREE.BufferGeometry();
+    geometry.setAttribute("position", new THREE.Float32BufferAttribute(position, 3));
+    geometry.setIndex(index);
+    geometry.computeVertexNormals();
+    const p = geometry.attributes.position, n = geometry.attributes.normal;
+    for (let i = 0; i < p.count; i++) {
+      if (Math.abs(p.getX(i)) < 1e-6) {                                        // 좌우가 만나는 선의 이음새 없애기
+        const length = Math.hypot(n.getY(i), n.getZ(i)) || 1;
+        n.setXYZ(i, 0, n.getY(i) / length, n.getZ(i) / length);
+      }
+      p.setXYZ(i, p.getX(i) + n.getX(i) * lift, p.getY(i) + n.getY(i) * lift, p.getZ(i) + n.getZ(i) * lift);
+    }
+    return geometry;
   });
-  geometry.translate(0, 0, -(width / 2 - bevel));
-  geometry.rotateY(Math.PI / 2);    // 옆모습의 앞쪽은 -Z로 돌리기
-  return geometry;
+  return mergeGeometries(parts);
 }
 
-function makeBodyGeometry() {
-  const back = -CAR.rearOverhang;
-  const front = CAR.length - CAR.rearOverhang;
-  const side = new THREE.Shape();
-  side.moveTo(back + 0.08, 0.22);
-  for(const wheel of [0, CAR.wheelbase]) {
-    side.absarc(wheel, 0.32, 0.38, Math.PI + 0.266, -0.266, true);      // 바퀴 자리 파내기
+const range = (from, to, count) => Array.from({ length: count + 1 }, (_, i) => from + (to - from) * i / count);
+
+// 재질이 같은 부품끼리 합쳐 두고, 모든 차가 함께 쓴다
+function plain(geometry, x = 0, y = 0, u = 0) {
+  geometry.deleteAttribute("uv");
+  return geometry.translate(x, y, -u);
+}
+const block = (w, h, d, x, y, u) => plain(new THREE.BoxGeometry(w, h, d), x, y, u);
+
+function makeEnd(u, side) {                                                    // 앞뒤 끝을 막는 면
+  const shape = new THREE.Shape(range(0, 1, 40).map((s) => bodyPoint(u, s)).map(([x, y]) => new THREE.Vector2(x, y))
+    .concat(range(1, 0, 40).map((s) => bodyPoint(u, s)).map(([x, y]) => new THREE.Vector2(-x, y))));
+  const geometry = new THREE.ShapeGeometry(shape);
+  if (side > 0) geometry.rotateY(Math.PI);
+  return plain(geometry, 0, 0, u);
+}
+
+function makeCarParts() {
+  // 바퀴 자리 근처는 촘촘하게 나눈다
+  const arch = (wheel) => range(0, Math.PI, 18).map((a) => wheel - Math.cos(a) * (WHEEL.arch - 1e-4));
+  const edges = [0, CAR.wheelbase].flatMap((wheel) => [wheel - WHEEL.arch - 1e-4, wheel + WHEEL.arch + 1e-4]);
+  const us = [...new Set([...range(REAR + 0.2, FRONT - 0.2, 28),
+    ...range(0, Math.PI / 2, 12).flatMap((a) => [REAR + 0.2 * (1 - Math.sin(a)), FRONT - 0.2 * (1 - Math.sin(a))]),   // 끝은 촘촘하게
+    ...arch(0), ...arch(CAR.wheelbase), ...edges])].sort((a, b) => a - b);
+  const all = [...range(0, 0.4, 5), ...range(0.4, 0.6, 5).slice(1), ...range(0.6, 1, 16).slice(1)];
+  const side = all.filter((s) => s >= 0.39);
+  const cabin = us.filter((u) => u >= -0.6 && u <= 2.25);
+  const body = [
+    makeSkin(bodyPoint, us.filter((u) => u <= cabin[0]), all),
+    makeSkin(bodyPoint, cabin, side),                                          // 실내 위는 뚫어 둔다
+    makeSkin(bodyPoint, us.filter((u) => u >= cabin.at(-1)), all),
+  ];
+
+  const roofU = range(-0.72, 2.42, 40), rail = range(0.49, 0.64, 6);
+  const frame = [
+    makeSkin(cabinPoint, roofU, rail, 0.004),                                  // 앞 기둥부터 뒤 기둥까지 이어지는 테두리
+    makeSkin(cabinPoint, range(0.02, 1.36, 14), range(0, 0.5, 5), 0.004),      // 지붕
+    makeSkin(cabinPoint, range(-0.72, -0.2, 14), range(0.6, 1, 6), 0.004),      // 뒤 기둥
+  ];
+
+  // 사이드미러
+  const mirror = [], mirrorGlass = [];
+  for (const k of [-1, 1]) {
+    const shell = new THREE.SphereGeometry(1, 20, 12);
+    const p = shell.attributes.position;
+    for (let i = 0; i < p.count; i++) {
+      const soft = (v, size) => Math.sign(v) * Math.abs(v) ** 0.55 * size;     // 공을 둥근 상자로
+      p.setXYZ(i, soft(p.getX(i), 0.1), soft(p.getY(i), 0.065), Math.min(0.035, soft(p.getZ(i), 0.075)));
+    }
+    shell.computeVertexNormals();
+    mirror.push(plain(shell, k * 0.99, 0.985, 1.98), block(0.12, 0.025, 0.05, k * 0.87, 0.925, 1.99));
+    mirrorGlass.push(block(0.165, 0.1, 0.004, k * 0.99, 0.985, 1.943));
   }
-  side.lineTo(front - 0.12, 0.22);
-  side.quadraticCurveTo(front, 0.24, front, 0.4);       // 앞 범퍼
-  side.quadraticCurveTo(front, 0.66, front - 0.2, 0.71);          
-  side.quadraticCurveTo(2.9, 0.83, 2.4, 0.87);          // 보닛
-  side.lineTo(2.32, 0.78);                              // 실내 바닥
-  side.lineTo(-0.35, 0.78);
-  side.lineTo(-0.42, 0.93);                             // 트렁크
-  side.quadraticCurveTo(back + 0.05, 0.95, back + 0.02, 0.8);
-  side.quadraticCurveTo(back, 0.6, back, 0.4);          // 뒤 범퍼
-  side.quadraticCurveTo(back, 0.24, back + 0.08, 0.22);
-  return extrudeSide(side, CAR.width, 0.06);
-}
 
-function makeGlassGeometry() {
-  const side = new THREE.Shape();
-  side.moveTo(2.36, 0.86);
-  side.quadraticCurveTo(1.95, 1.2, 1.5, 1.41);          // 앞 유리
-  side.lineTo(0.15, 1.41);
-  side.quadraticCurveTo(-0.3, 1.2, -0.62, 0.92);        // 뒤 유리
-  const geometry = extrudeSide(side, 1.66, 0.02);
-  const point = geometry.attributes.position;
-  for(let i = 0; i < point.count; i++) {                // 위로 갈수록 좁게
-    point.setX(i, point.getX(i) * (1 - 0.3 * (point.getY(i) - 0.86)));
+  // 문 틈: 어두운 가는 띠
+  const seams = [2.12, 0.93, -0.02].map((u) => makeSkin(bodyPoint, [u - 0.004, u + 0.004], range(0.5, u < 0 ? 0.8 : 0.985, 20), 0.0015));
+  seams.push(makeSkin(bodyPoint, range(-0.02, 2.12, 30).filter((u) => Math.abs(u) > WHEEL.arch), [0.955, 0.962], 0.0015));
+  seams.push(makeSkin(bodyPoint, range(2.36, 3.5, 20), [0.455, 0.463], 0.0015));     // 보닛 틈
+  seams.push(makeSkin(bodyPoint, [-0.625, -0.617], range(0, 0.45, 8), 0.0015));
+
+  const handles = [1.12, 0.12].flatMap((u) => [-1, 1].map((k) =>
+    block(0.022, 0.022, 0.17, k * (bodyPoint(u, 0.72)[0] + 0.012), 0.765, u)));
+
+  const dark = [
+    ...seams,
+    block(1.06, 0.2, 0.03, 0, 0.36, FRONT + 0.002), block(1.2, 0.1, 0.03, 0, 0.3, REAR),
+    makeSkin(cabinPoint, [0.9, 0.99], range(0.62, 1, 6), 0.003),                // 가운데 기둥
+    makeSkin(bodyPoint, range(WHEEL.arch + 0.01, CAR.wheelbase - WHEEL.arch - 0.01, 20), range(0.968, 1, 2), 0.004),   // 문 아래 몰딩
+    ...[0, CAR.wheelbase].flatMap((wheel) => [-1, 1].flatMap((k) => [           // 바퀴 자리 안쪽: 위를 덮는 통과 안쪽 벽
+      plain(new THREE.CylinderGeometry(WHEEL.arch, WHEEL.arch, 0.45, 24, 1, true, -0.35, Math.PI + 0.7)
+        .rotateZ(Math.PI / 2), k * 0.685, WHEEL.radius, wheel),
+      plain(new THREE.CircleGeometry(WHEEL.arch, 24, -0.35, Math.PI + 0.7).rotateY(Math.PI / 2), k * 0.46, WHEEL.radius, wheel),
+    ])),
+  ];
+  const bars = [0.3, 0.335, 0.37, 0.405].map((y) => block(1.0, 0.006, 0.01, 0, y, FRONT + 0.02));     // 그릴의 가로줄
+
+  // 바퀴: 타이어, 휠 살 10개, 안쪽 어두운 판
+  const tires = [], rims = [];
+  const profile = [[0.215, -0.1], [0.29, -0.108], [0.316, -0.095], [0.325, -0.07], [0.325, 0.07], [0.316, 0.095], [0.29, 0.108], [0.215, 0.1]];
+  for (const wheel of [0, CAR.wheelbase]) {
+    for (const k of [-1, 1]) {
+      const at = (geometry) => plain(geometry.rotateY(k * Math.PI / 2), k * WHEEL.x, WHEEL.radius, wheel);
+      tires.push(plain(new THREE.LatheGeometry(profile.map(([r, y]) => new THREE.Vector2(r, y)), 36).rotateZ(-Math.PI / 2),
+        k * WHEEL.x, WHEEL.radius, wheel));
+      dark.push(at(new THREE.CircleGeometry(0.22, 40).translate(0, 0, 0.045)));
+      rims.push(at(new THREE.TorusGeometry(0.214, 0.011, 6, 36).translate(0, 0, 0.092)));
+      rims.push(at(new THREE.CylinderGeometry(0.045, 0.052, 0.03, 24).rotateX(Math.PI / 2).translate(0, 0, 0.08)));
+      for (let i = 0; i < 10; i++) {
+        const angle = (Math.floor(i / 2) * 72 + (i % 2 ? 11 : -11)) * Math.PI / 180;
+        rims.push(at(new THREE.BoxGeometry(0.02, 0.18, 0.022).translate(0, 0.125, 0.08).rotateZ(angle)));
+      }
+    }
   }
-  geometry.computeVertexNormals();
-  return geometry;
-}
 
-const CAR_PARTS = {
-  body: makeBodyGeometry(),
-  glass: makeGlassGeometry(),
-  tire: new THREE.CylinderGeometry(0.32, 0.32, 0.2, 32).rotateZ(Math.PI / 2),
-  rim: new THREE.CylinderGeometry(0.2, 0.2, 0.205, 32).rotateZ(Math.PI / 2),
+  const lampU = range(3.3, 3.69, 22), tailU = range(0, Math.PI / 2, 12).map((a) => REAR + 0.001 + 0.2 * (1 - Math.cos(a)));
+  return {
+    paint: mergeGeometries([...body, makeEnd(FRONT, 1), makeEnd(REAR, -1), ...frame, ...mirror, ...handles].map(clean)),
+    inside: mergeGeometries([...body, ...frame].map(clean)),
+    glass: mergeGeometries([makeSkin(cabinPoint, roofU, range(0, 1, 16)), makeSkin(bodyPoint, lampU, range(0.47, 0.64, 8), 0.003)].map(clean)),
+    dark: mergeGeometries(dark.map(clean)),
+    tire: mergeGeometries(tires.map(clean)),
+    metal: mergeGeometries([...rims, ...mirrorGlass, ...bars].map(clean)),
+    lamp: mergeGeometries([makeSkin(bodyPoint, lampU, [0.485, 0.525], 0.006)].map(clean)),
+    tail: mergeGeometries([makeSkin(bodyPoint, tailU, range(0.55, 0.66, 5), 0.004),
+      ...[-1, 1].map((k) => block(0.4, 0.075, 0.012, k * 0.55, 0.725, REAR))].map(clean)),
+    plate: mergeGeometries([block(0.52, 0.11, 0.012, 0, 0.36, FRONT + 0.028), block(0.52, 0.11, 0.012, 0, 0.56, REAR)].map(clean)),
+  };
+}
+const clean = (geometry) => (geometry.index ? geometry.toNonIndexed() : geometry);
+const CAR_PARTS = makeCarParts();
+
+const standard = (color, roughness, metalness = 0) => new THREE.MeshStandardMaterial({ color, roughness, metalness });
+const CAR_MATERIALS = {
+  glass: standard("#0d1114", 0.08, 0.5),       // 바깥 면만 그려서 운전석에서는 밖이 보인다
+  dark: new THREE.MeshStandardMaterial({ color: "#0c0d0f", roughness: 0.7, side: THREE.DoubleSide }),
+  tire: standard("#17181a", 0.92),
+  metal: standard("#b9bec4", 0.28, 0.85),
+  lamp: new THREE.MeshStandardMaterial({ color: "#ffffff", emissive: "#dfe9ff", emissiveIntensity: 0.9, roughness: 0.2 }),
+  tail: new THREE.MeshStandardMaterial({ color: "#a30f16", emissive: "#5c0508", roughness: 0.2 }),
+  plate: standard("#e9ebec", 0.6),             // 글자 없는 번호판
+  inside: new THREE.MeshStandardMaterial({ color: "#2b2d30", roughness: 0.95, side: THREE.BackSide }),
 };
-
-// 유리는 바깥 면만 그려서, 운전석 안에서는 밖이 그대로 보인다.
-const GLASS = new THREE.MeshStandardMaterial({ color: "#14191d", roughness: 0.15, metalness: 0.4});
-const TIRE = new THREE.MeshStandardMaterial({ color: "#141618", roughness: 0.9});
-const RIM = new THREE.MeshStandardMaterial({ color: "#a9afb5", roughness: 0.35, metalness: 0.7});
 
 function addPart(parent, geometry, material, x = 0, y = 0, z = 0) {
   const mesh = new THREE.Mesh(geometry, material);
@@ -410,66 +550,98 @@ function addPart(parent, geometry, material, x = 0, y = 0, z = 0) {
   mesh.castShadow = true;
   mesh.receiveShadow = true;
   parent.add(mesh);
+  return mesh;
 }
 
-// 두 점을 잇는 기둥
-function addPillar(parent, from, to, material) {
-  const start = new THREE.Vector3(...from), end = new THREE.Vector3(...to);
-  const pillar = new THREE.Mesh(new THREE.BoxGeometry(0.05, 0.07, start.distanceTo(end)), material);
-  pillar.position.lerpVectors(start, end, 0.5);
-  pillar.lookAt(end);
-  pillar.castShadow = true;
-  parent.add(pillar);
-}
-
-function makeCar(parent, color) {
+function makeCar(parent, color, mine = false) {
   const car = new THREE.Group();
   const paint = new THREE.MeshPhysicalMaterial({
-    color, roughness: 0.5, metalness: 0.1, clearcoat: 0.4, clearcoatRoughness: 0.3,
+    color, roughness: 0.42, metalness: 0.35, clearcoat: 1, clearcoatRoughness: 0.08,
   });
-  const front = CAR.rearOverhang - CAR.length, back = CAR.rearOverhang;
-
-  addPart(car, CAR_PARTS.body, paint);
-  addPart(car, CAR_PARTS.glass, GLASS);
-  addPart(car, new THREE.BoxGeometry(1.4, 0.05, 1.5), paint, 0, 1.43, -0.82);     // 지붕
-  addBox(car, [1.6, 0.02, 2.6], [0, 0.79, -1.0], "#24282c");                      // 실내 바닥
-
-  for(const side of [-1, 1]) {
-    addPart(car, new THREE.BoxGeometry(0.06, 0.13, 2.76), paint, side * 0.85, 0.84, -0.99);     // 문 윗부분
-    addPillar(car, [side * 0.82, 0.88, -2.36], [side * 0.69, 1.42, -1.5], paint);
-    addPillar(car, [side * 0.83, 0.88, -0.75], [side * 0.7, 1.42, -0.75], paint);
-    addPillar(car, [side * 0.82, 0.92, 0.58], [side * 0.69, 1.42, -0.12], paint);
-
-    addBox(car, [0.4, 0.09, 0.08], [side * 0.62, 0.58, front + 0.045], "#fff8dc");      // 전조등
-    addBox(car, [0.36, 0.1, 0.06], [side * 0.64, 0.68, back - 0.03], "#b3141c");        // 후미등
-    for(const z of [0, -CAR.wheelbase]) {
-      addPart(car, CAR_PARTS.tire, TIRE, side * 0.78, 0.32, z);
-      addPart(car, CAR_PARTS.rim, RIM, side * 0.78, 0.32, z);
-    }
+  for (const [name, geometry] of Object.entries(CAR_PARTS)) {
+    if (name === "inside" && !mine) continue;                                  // 실내는 내 차에만 필요하다
+    addPart(car, geometry, name === "paint" ? paint : CAR_MATERIALS[name]);
   }
-  addBox(car, [0.8, 0.12, 0.05], [0, 0.42, front + 0.025], "#15181a");          // 그릴
+  addBox(car, [1.6, 0.02, 2.6], [0, 0.72, -1.0], "#24282c");                   // 실내 바닥
   parent.add(car);
   return car;
 }
 
-const myCar = makeCar(scene, "#2d6cb5");
+const myCar = makeCar(scene, "#2d6cb5", true);
 
 // 운전석 부품 : 대시보드와 핸들
-addBox(myCar, [1.6, 0.12, 0.4], [0, 0.83, -2.15], "#1b1e21");
+addBox(myCar, [1.6, 0.12, 0.3], [0, 0.82, -2.28], "#1b1e21");
 
 const steeringColumn = new THREE.Group();
-steeringColumn.position.set(EYE.x, 0.9, -2.0)
+steeringColumn.position.set(EYE.x, 0.89, -2.08);
 steeringColumn.rotation.x = -0.4;
 myCar.add(steeringColumn);
 
 const steeringWheel = new THREE.Group();    // 회전 담당
 steeringColumn.add(steeringWheel);
-steeringWheel.add(new THREE.Mesh(
-  new THREE.TorusGeometry(0.17, 0.014, 12, 48),
-  new THREE.MeshStandardMaterial({ color: "#101214", roughness: 0.6})
-));
-addBox(steeringWheel, [0.32, 0.03, 0.015], [0, 0, 0], "#2b2f33");
-addBox(steeringWheel, [0.03, 0.16, 0.015], [0, -0.08, 0], "#2b2f33");
+// 가죽 무늬: 작은 점을 촘촘히 찍는다
+const leather = makeCanvas(256, 256, (ctx, w, h) => {
+  ctx.fillStyle = "#808080";
+  ctx.fillRect(0, 0, w, h);
+  addGrain(ctx, w, h, 120);
+});
+leather.repeat.set(12, 2);
+const LEATHER = new THREE.MeshStandardMaterial({ color: "#26282b", roughness: 0.65, bumpMap: leather, bumpScale: 0.6 });
+const PLASTIC = new THREE.MeshStandardMaterial({ color: "#1b1d20", roughness: 0.8 });
+const SILVER = new THREE.MeshStandardMaterial({ color: "#a4a9ae", roughness: 0.35, metalness: 0.8 });
+
+// 테두리: 엄지를 걸치는 10시와 2시 쪽을 조금 두껍게
+function makeRim() {
+  const radius = 0.172;
+  const geometry = new THREE.TorusGeometry(radius, 0.0145, 24, 120);
+  const point = geometry.attributes.position;
+  for (let i = 0; i < point.count; i++) {
+    const x = point.getX(i), y = point.getY(i);
+    const angle = Math.atan2(y, x) * 180 / Math.PI;
+    const near = Math.min(Math.abs(angle - 35), Math.abs(angle - 145));       // 10시, 2시에서 떨어진 각도
+    const thick = 1 + 0.25 * Math.exp(-((near / 14) ** 2));
+    const length = Math.hypot(x, y);
+    const scale = (radius + (length - radius) * thick) / length;
+    point.setXYZ(i, x * scale, y * scale, point.getZ(i) * thick);
+  }
+  return geometry;
+}
+
+addPart(steeringWheel, makeRim(), LEATHER);
+addPart(steeringWheel, new THREE.TorusGeometry(0.172, 0.0152, 20, 8, 0.07).rotateZ(Math.PI / 2 - 0.035),
+  new THREE.MeshStandardMaterial({ color: "#c8372d", roughness: 0.6 }));               // 12시 표시
+
+// 점들을 부드럽게 이은 모양을 두께만큼 밀어낸 부품
+function makePlate(points, depth) {
+  const shape = new THREE.Shape(new THREE.SplineCurve(points.map(([x, y]) => new THREE.Vector2(x, y))).getPoints(60));
+  return new THREE.ExtrudeGeometry(shape, {
+    depth, bevelThickness: 0.005, bevelSize: 0.005, bevelSegments: 4,
+  });
+}
+
+// 가운데 에어백 덮개
+addPart(steeringWheel, makePlate([
+  [-0.07, 0.035], [0, 0.047], [0.07, 0.035], [0.066, -0.02], [0.035, -0.062],
+  [0, -0.068], [-0.035, -0.062], [-0.066, -0.02], [-0.07, 0.035],
+], 0.022), PLASTIC, 0, 0, -0.008);
+addPart(steeringWheel, new THREE.TorusGeometry(0.017, 0.0015, 12, 40), SILVER, 0, -0.005, 0.019);
+
+for (const side of [-1, 1]) {
+  // 양옆 살과 버튼
+  addPart(steeringWheel, makePlate([
+    [side * 0.055, 0.03], [side * 0.11, 0.022], [side * 0.166, 0.026], [side * 0.168, -0.004],
+    [side * 0.11, -0.02], [side * 0.055, -0.025], [side * 0.055, 0.03],
+  ], 0.008), PLASTIC, 0, 0, -0.01);
+  addPart(steeringWheel, new THREE.CylinderGeometry(0.0135, 0.0135, 0.005, 32).rotateX(Math.PI / 2),
+    SILVER, side * 0.108, 0.002, 0.005);
+  addPart(steeringWheel, new THREE.CylinderGeometry(0.0115, 0.0115, 0.007, 32).rotateX(Math.PI / 2),
+    PLASTIC, side * 0.108, 0.002, 0.005);
+  // 아래쪽 살 두 개
+  addPart(steeringWheel, makePlate([
+    [side * 0.014, -0.055], [side * 0.036, -0.055], [side * 0.05, -0.16], [side * 0.034, -0.166], [side * 0.014, -0.055],
+  ], 0.006), SILVER, 0, 0, -0.01);
+}
+addPart(steeringColumn, new THREE.CylinderGeometry(0.035, 0.045, 0.14, 32).rotateX(Math.PI / 2), PLASTIC, 0, 0, -0.085);   // 핸들 축
 
 // ⑦ 내 차의 상태와 코스 불러오기
 const resultBox = document.getElementById("result");
@@ -502,10 +674,12 @@ function loadCourse(id) {
     addFlat(courseGroup, line.width, line.depth, [line.x, 0.01, line.z], PAINT);
   }
   (course.detect ?? []).forEach((line, n) => {
-    const paint = course.lap && n === 0 ? PAINT : YELLOW;
+    const paint = course.city && n === 0 ? PAINT : YELLOW;
     for (let i = 1; i < line.length; i++) addStripe(courseGroup, line[i - 1], line[i], 0.12, paint);
   });
-  if (course.lap) buildLap();
+  if (course.city) buildLap();
+  if (course.city) courseGroup.add(getCity());
+  if (course.free) startTraffic(courseGroup, makeCar);
   if (course.exam) addStripe(courseGroup, [x1, course.confirmZ], [x2, course.confirmZ], 0.15, PAINT);
   for (const wall of course.walls) {
     const box = addBox(courseGroup, [wall.width, wall.height, wall.depth], [wall.x, wall.height / 2, wall.z], "#ffffff");
@@ -522,27 +696,41 @@ function loadCourse(id) {
   obstacles = [
     ...course.parkedCars.map((parked) => carCorners(parked.x, parked.z, parked.heading)),
     ...course.walls.map(wallCorners),
+    ...(course.free ? buildings.map(wallCorners) : []),            // 자유 주행에서는 건물에도 부딪힌다. 
   ];
   document.getElementById("course").textContent = course.name;
+  document.getElementById("guide").textContent =
+    ["↑↓←→ 운전", "Space 브레이크", course.hint, "P 결과", "R 처음부터", "K 모든 조작키"].filter(Boolean).join(" · ");
   reset();
 }
 
+// ⑦-2 조작키 안내: 키를 추가하면 여기에도 한 줄 추가한다
+const KEY_GUIDE = {
+  "코스": Object.values(COURSES).map(({ name }, i) => [i + 1, name]),
+  "운전": [["↑ ↓", "전진, 후진"], ["← →", "핸들"], ["Space", "브레이크"], ["C", "핸들 바로"],
+    ["F", "주차브레이크"], ["A", "가속 (한 바퀴)"]],
+  "신호": [[",", "왼쪽 깜빡이"], [".", "오른쪽 깜빡이"], ["H", "비상등"]],
+  "화면": [["V", "위 → 운전석 → 3인칭"], ["Z", "넓게 보기"], ["P", "결과 보기"], ["R", "처음부터"], ["K", "이 창 닫기"]],
+  "운전석": [["Q", "왼쪽 보기"], ["E", "오른쪽 보기"], ["B", "뒤 보기"], ["N", "왼쪽 거울 맞추기"], ["M", "오른쪽 거울 맞추기"]],
+};
+const helpBox = document.getElementById("help");
+helpBox.innerHTML = Object.entries(KEY_GUIDE).map(([title, rows]) =>
+  `<div><b>${title}</b>${rows.map(([key, text]) => `<br><kbd>${key}</kbd>${text}`).join("")}</div>`).join("");
+
 // ⑧ 키보드 (한글 입력 상태에서도 되도록 e.code 사용)
 const keys = new Set();
-let topView = true;
+let view = "top";   // top 위에서, driver 운전석, chase 차 뒤에서
 let wideView = false;   // 넓게 보기
 addEventListener("keydown", (e) => {
   if (e.code.startsWith("Arrow") || e.code === "Space") e.preventDefault();
-  if (!e.repeat && e.code === "KeyV") topView = !topView;
+  if (!e.repeat && e.code === "KeyV") view = { top: "driver", driver: "chase", chase: "top" }[view];
   if (!e.repeat && e.code === "KeyZ") wideView = !wideView;
-  if (e.code === "Digit1") loadCourse("reverse");
-  if (e.code === "Digit2") loadCourse("parallel");
-  if (e.code === "Digit3") loadCourse("narrow");
-  if (e.code === "Digit4") loadCourse("exam");
-  if (e.code === "Digit5") loadCourse("lap");
+  const id = Object.keys(COURSES)[e.code.replace("Digit", "") - 1];   // 1이면 첫 번째 코스
+  if (id) loadCourse(id);
   const blink = { Comma: "left", Period: "right", KeyH: "hazard" }[e.code];
   if (blink && !e.repeat) state.blink = state.blink === blink ? null : blink;   // 다시 누르면 끄기
   if (e.code === "KeyF" && !e.repeat && state.speed === 0) state.brake = !state.brake;
+  if (e.code === "KeyK" && !e.repeat) helpBox.hidden = !helpBox.hidden;
   if (e.code === "KeyR") reset();
   if (e.code === "KeyP") showResult();
   if (!e.repeat && (e.code === "ArrowUp" || e.code === "ArrowDown")) resultBox.hidden = true;
@@ -615,7 +803,7 @@ function recordSideGaps() {
 // 네 바퀴가 땅에 닿는 위치. 앞의 두 개가 뒷바퀴
 function wheelPoints() {
   const sin = Math.sin(state.heading), cos = Math.cos(state.heading);
-  return [[-0.78, 0], [0.78, 0], [-0.78, -CAR.wheelbase], [0.78, -CAR.wheelbase]].map(
+  return [[-WHEEL.x, 0], [WHEEL.x, 0], [-WHEEL.x, -CAR.wheelbase], [WHEEL.x, -CAR.wheelbase]].map(
     ([lx, lz]) => [state.x + lx * cos + lz * sin, state.z - lx * sin + lz * cos]
   );
 }
@@ -683,13 +871,18 @@ function signalColor() {
   return t < 12 ? "green" : t < 15 ? "yellow" : "red";
 }
 
-function updateLap(dt) {
-  const lap = state.lap;
-  lap.clock += dt;
+// 시간을 보내고 신호등 불을 바꾼다
+function updateSignal(dt) {
+  state.lap.clock += dt;
   const signal = signalColor();
   ["red", "yellow", "green"].forEach((color, i) => {
     lampMeshs[i].material = color === signal ? LAMPS[i] : LAMP_OFF;
   });
+}
+
+function updateLap(dt) {
+  const lap = state.lap;
+  const signal = signalColor();
   if(lap.done) return;
 
   const wheels = wheelPoints();
@@ -825,6 +1018,11 @@ function judgeParking() {
 function showResult() {
   if (course.exam) return showExamResult();
   if(course.lap) return showLapResult();
+  if (course.free) {
+    resultBox.textContent = "자유 주행에는 채점이 없어요.";
+    resultBox.hidden = false;
+    return;
+  }
   const { inside, tilt, gaps } = judgeParking();
   if (state.speed !== 0) {
     resultBox.textContent = "차를 먼저 멈춰 주세요.";
@@ -846,16 +1044,19 @@ function moveToward(value, target, step) {
 }
 
 function update(dt) {
-  const adjusting = selected >= 0 && !topView;   // 거울을 맞추는 중이면 운전하지 않는다
+  const adjusting = selected >= 0 && view === "driver";   // 거울을 맞추는 중이면 운전하지 않는다
   const turn = adjusting ? 0 : keys.has("ArrowLeft") - keys.has("ArrowRight");
   const limit = MAX_STEER;
-  state.steer = Math.max(-limit, Math.min(limit, state.steer + turn * 0.6 * dt));
+  const steerSpeed = MAX_STEER * WHEEL_SPEED / WHEEL_TURNS;   // 핸들 빠르기를 앞바퀴 빠르기로 바꾸기
+  state.steer = Math.max(-limit, Math.min(limit, state.steer + turn * steerSpeed * dt));
 
   const gas = adjusting || state.brake ? 0 : keys.has("ArrowUp") - keys.has("ArrowDown");
+  const frontHeight = groundHeight(state.x - Math.sin(state.heading) * CAR.wheelbase, state.z - Math.cos(state.heading) * CAR.wheelbase);
+  const slope = (frontHeight - groundHeight(state.x, state.z)) / CAR.wheelbase;
   if (keys.has("Space")) state.speed = moveToward(state.speed, 0, 5 * dt);
   else {
-    // 한 바퀴 코스는 평소 시속 15km, A를 누르면 25km까지
-    const top = course.lap && gas > 0 ? (keys.has("KeyA") ? 25 : 15) / 3.6 : MAX_SPEED;
+    // 한 바퀴 코스는 평소 시속 10km, A를 누르면 25km까지
+    const top = course.city && gas > 0 ? (keys.has("KeyA") ? 25 : 10) / 3.6 : MAX_SPEED;
     state.speed = moveToward(state.speed, gas * top, 1.5 * dt);
   }
 
@@ -865,7 +1066,8 @@ function update(dt) {
   const z = state.z - Math.cos(heading) * state.speed * dt;
   const corners = carCorners(x, z, heading);
 
-  if (obstacles.some((obstacle) => overlaps(corners, obstacle))) {
+  const blocks = course.free ? [...obstacles, ...trafficBoxes()] : obstacles;   // 움직이는 차는 매번 새로 확인
+  if (blocks.some((obstacle) => overlaps(corners, obstacle))) {
     state.speed = 0;
     if (!state.hitAt) {
       state.hits += 1;
@@ -881,9 +1083,14 @@ function update(dt) {
   }
 
   if (course.exam) updateExam(dt);
+  if (course.city) updateSignal(dt);
+  if (course.free) {
+    updateTraffic(dt, { groundHeight, carCorners, overlaps }, carCorners(state.x, state.z, state.heading));
+  }
   if (course.lap) updateLap(dt);
-  myCar.position.set(state.x, 0, state.z);
-  myCar.rotation.y = state.heading;
+  state.y = groundHeight(state.x, state.z);
+  myCar.position.set(state.x, state.y, state.z);
+  myCar.rotation.set(Math.atan(slope), state.heading, 0, "YXZ");            // 기울기만큼 앞을 든다.
 }
 
 // ⑫ 카메라 두 대: 위에서 보기, 운전석에서 보기
@@ -892,25 +1099,48 @@ topCamera.position.set(0, 20, 0);
 topCamera.up.set(0, 0, -1);
 topCamera.lookAt(0, 0, 0);
 
-const driverCamera = new THREE.PerspectiveCamera(60, 1, 0.05, 100);
+const driverCamera = new THREE.PerspectiveCamera(60, 1, 0.05, 400);
 driverCamera.position.set(EYE.x, EYE.y, EYE.z);
 driverCamera.rotation.order = "YXZ";
 myCar.add(driverCamera);
 
+// Q, E, B로 고개를 돌린 각도
+function lookAngle() {
+  if (keys.has("KeyQ")) return Math.PI * 75 / 180;
+  if (keys.has("KeyE")) return -Math.PI * 75 / 180;
+  return keys.has("KeyB") ? Math.PI : 0;
+}
+
 function lookAround() {
-  let angle = 0;
-  if (keys.has("KeyQ")) angle = 75;
-  if (keys.has("KeyE")) angle = -75;
-  if (keys.has("KeyB")) angle = 180;
-  driverCamera.rotation.set(-0.12, angle * Math.PI / 180, 0);
+  driverCamera.rotation.set(-0.2, lookAngle(), 0);
+}
+
+// 차 뒤에서 따라가는 3인칭 카메라
+const CHASE = { back: 7.3, height: 2.8, ahead: 4 };   // 차 가운데에서 뒤로, 높이, 바라보는 앞쪽 거리 (m)
+const chaseCamera = new THREE.PerspectiveCamera(55, 1, 0.1, 400);
+let chaseHeading = 0;
+
+function followChase(dt) {
+  const gap = state.heading - chaseHeading;
+  // 차의 방향을 조금 늦게 따라간다. 코스를 바꿔 차이가 크면 바로 맞춘다
+  chaseHeading = Math.abs(gap) > 1.5 ? state.heading : chaseHeading + gap * (1 - Math.exp(-4 * dt));
+
+  const angle = chaseHeading + lookAngle();
+  const sin = Math.sin(angle), cos = Math.cos(angle);
+  const far = wideView ? 1.6 : 1;                    // Z를 누르면 더 멀리서
+  const x = state.x - Math.sin(state.heading) * 1.35, z = state.z - Math.cos(state.heading) * 1.35;   // 차의 가운데
+  chaseCamera.position.set(x + sin * CHASE.back * far, CHASE.height * far + state.y, z + cos * CHASE.back * far);
+  chaseCamera.lookAt(x - sin * CHASE.ahead, 0.6 + state.y, z - cos * CHASE.ahead);
 }
 
 // 위에서 보는 카메라와 햇빛이 내 차를 따라다닌다
 function followCar() {
-  topCamera.position.set(state.x, 20, state.z + 2.5);   // 아래 안내 띠에 칸이 가리지 않게
+  topCamera.position.set(state.x, 90, state.z + 2.5);   // 건물보다 높은 곳에서 본다
   topCamera.zoom = wideView ? 0.5 : 1;
   topCamera.updateProjectionMatrix();
-  sun.position.set(state.x - 8, 14, state.z - 7);
+  sun.position.set(state.x - 24, 42, state.z - 21);
+  // 위에서 볼 때는 안개를 멀리 밀어내고, 도시에서는 더 멀리까지 보이게 한다
+  [scene.fog.near, scene.fog.far] = view === "top" ? [500, 900] : course.city ? [60, 260] : [35, 95];
   sun.target.position.set(state.x, 0, state.z);
 }
 
@@ -924,6 +1154,8 @@ function resize() {
   topCamera.updateProjectionMatrix();
   driverCamera.aspect = ratio;
   driverCamera.updateProjectionMatrix();
+  chaseCamera.aspect = ratio;
+  chaseCamera.updateProjectionMatrix();
   renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
   renderer.setSize(innerWidth, innerHeight);
 }
@@ -935,8 +1167,8 @@ const MIRROR = { width: 0.24, ratio: 1.6, outward: 9, down: 11};
 const screenCamera = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
 
 function makeMirror(side, frameId) {
-  const camera = new THREE.PerspectiveCamera(34, MIRROR.ratio, 0.05, 100);
-  camera.position.set(side * 1.0, 1.0, -2.0);
+  const camera = new THREE.PerspectiveCamera(34, MIRROR.ratio, 0.05, 400);
+  camera.position.set(side * 1.0, 1.0, -1.93);
   camera.rotation.order = "YXZ";
   camera.rotation.y = Math.PI + side * MIRROR.outward * Math.PI / 180;
   camera.rotation.x = -MIRROR.down * Math.PI / 180;
@@ -955,8 +1187,8 @@ function makeMirror(side, frameId) {
 const mirrors = [makeMirror(-1, "mirrorLeft"), makeMirror(1, "mirrorRight")];
 
 function drawMirrors() {
-  for (const mirror of mirrors) mirror.frame.hidden = topView;
-  if(topView) return;
+  for (const mirror of mirrors) mirror.frame.hidden = view !== "driver";
+  if(view !== "driver") return;
 
   const w = Math.min(320, innerWidth * MIRROR.width);
   const h = w / MIRROR.ratio;
@@ -983,7 +1215,7 @@ let selected = -1; // -1 선택 안함, 0 왼쪽 거울, 1 오른쪽 거을
 
 addEventListener("keydown", (e) => {
   const picked = { KeyN: 0, KeyM: 1 }[e.code];    // N : 왼쪽, M : 오른쪽
-  if(picked === undefined || e.repeat || topView) return;
+  if(picked === undefined || e.repeat || view !== "driver") return;
   selected = selected === picked ? -1 : picked;     // 같은 키를 다시 누르면 해제
   mirrors.forEach((mirror, i) => {
     mirror.frame.style.borderColor = i === selected ? "#ffc107" : "";
@@ -991,7 +1223,7 @@ addEventListener("keydown", (e) => {
 });
 
 function adjustMirror(dt) {
-  if(selected < 0 || topView) return;
+  if(selected < 0 || view !== "driver") return;
   const { rotation } = mirrors[selected].camera;
   const step = 10 * RAD * dt;     // 1초에 10도
   const turn = keys.has("ArrowRight") - keys.has("ArrowLeft");
@@ -1005,12 +1237,13 @@ const hud = document.getElementById("hud");
 const wheel = document.getElementById("wheel");
 const statusText = document.getElementById("status");
 function drawHud() {
-  const degrees = Math.round(state.steer * 180 / Math.PI * STEER_RATIO);
-  wheel.style.transform = `rotate(${-degrees}deg)`;
-  steeringWheel.rotation.z = degrees * Math.PI / 180;
-  const side = degrees > 0 ? "왼쪽" : degrees < 0 ? "오른쪽" : "가운데";
+  const turns = state.steer / MAX_STEER * WHEEL_TURNS;   // 핸들을 돌린 바퀴 수 (왼쪽이 +)
+  wheel.style.transform = `rotate(${-turns * 360}deg)`;
+  steeringWheel.rotation.z = turns * Math.PI * 2;
+  const amount = Math.abs(turns).toFixed(2);
+  const side = amount === "0.00" ? "가운데" : `${turns > 0 ? "왼쪽" : "오른쪽"} ${amount}바퀴`;
   const kmh = Math.abs(state.speed * 3.6).toFixed(1);
-  statusText.textContent = `핸들 ${side} ${Math.abs(degrees)}° · ${kmh}km/h · 충돌 ${state.hits}회`;
+  statusText.textContent = `핸들 ${side} · ${kmh}km/h · 충돌 ${state.hits}회`;
   if (course.exam) {
     const { time, touches, confirmed } = state.exam;
     document.getElementById("course").textContent =
@@ -1034,11 +1267,12 @@ renderer.setAnimationLoop(() => {
   last = now;
   update(dt);
   followCar();
+  followChase(dt);
   lookAround();
   adjustMirror(dt);
   drawHud();
   renderer.shadowMap.needsUpdate = true;
-  renderer.render(scene, topView ? topCamera : driverCamera);
+  renderer.render(scene, { top: topCamera, driver: driverCamera, chase: chaseCamera }[view]);
   drawMirrors();
 });
 </script>
